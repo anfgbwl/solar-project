@@ -26,7 +26,7 @@ st.caption(f"분석 좌표: {lat:.6f}, {lon:.6f}")
 @st.cache_data(ttl=86400)
 def get_tmy_weather(lat, lon):
     """PVGIS에서 표준기상년(TMY) 데이터를 받아옴 - 실제 구름/계절 패턴 반영"""
-    data, meta, inputs, metadata = pvlib.iotools.get_pvgis_tmy(lat, lon, map_variables=True)
+    data, meta = pvlib.iotools.get_pvgis_tmy(lat, lon, map_variables=True)
     return data  # DatetimeIndex, columns: ghi, dni, dhi, temp_air, wind_speed 등
 
 
