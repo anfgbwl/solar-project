@@ -454,6 +454,7 @@ if st.session_state.get("analysis_done"):
     if st.button("PV 상세 검색 (고급 분석)"):
         st.session_state["pv_lat"] = st.session_state["lat"]
         st.session_state["pv_lon"] = st.session_state["lon"]
+        st.session_state["address"] = st.session_state["addr_name"]        
         st.session_state["pv_ridge_az"] = st.session_state["ridge_az"]
         st.session_state["pv_s1_s"] = st.session_state["s1_s"]
         st.session_state["pv_s2_s"] = st.session_state["s2_s"]
