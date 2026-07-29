@@ -4,11 +4,9 @@ import numpy as np                              # 벡터/각도 계산, 배열 �
 import math                                     # 위경도-픽셀 변환 시 삼각함수 계산 시 사용
 import io                                       # API가 준 이미지 바이트를 PIL 이미지로 바로 읽는 용도
 from PIL import Image, ImageDraw                # 위상사진 위에 폴리곤/모듈 그리는 시각화 기능
-import matplotlib.pyplot as plt                 # 정밀 플롯용
 
 from pvlib import location, irradiance          # 태양 위치/일사량 계산**발전량 추정 엔진
 import pandas as pd                             # 시간대별 데이터 관리 DataFrame
-from functools import lru_cache                 # 데이터 속도 관리
 
 from pyproj import Transformer                                                      # 위경도-UTM 좌표계 변환기
 from shapely.geometry import shape, Polygon, MultiPolygon, box, LineString          # 도형(폴리곤/사각형/선분)
@@ -33,7 +31,7 @@ to_wgs = Transformer.from_crs("EPSG:32652", "EPSG:4326", always_xy=True)        
 # ------------------------------------------------------------
 @st.cache_data(ttl=3600) # 같은 (lat, lon)으로 재호출되면 1시간 동안 캐시된 값을 그대로 반환 (Streamlit 재실행 구조에서 중복 계산 방지)
 def get_annual_clearsky_cached(lat: float, lon: float, year: int = 2025):
-    lat_r, lon_r = round(lat, 4), round(lon, 4)  # 좌표를 소수 4자리로 반올림 (미세한 좌표 차이로 캐시가 매번 안 걸리는 것 방지)
+    lat, lon = round(lat, 4), round(lon, 4)  # 좌표를 소수 4자리로 반올림 (미세한 좌표 차이로 캐시가 매번 안 걸리는 것 방지)
     """위경도 기준 연간 청천공 일사량 + 태양위치 (캐싱해서 중복 계산 방지)"""
     site = location.Location(lat, lon, tz="Asia/Seoul", altitude=0)                 # pvlib 지점 객체 생성 (시간대: 한국 표준시)
     times = pd.date_range(f"{year}-01-01", f"{year}-12-31 23:00", freq="1h", tz="Asia/Seoul")
@@ -248,18 +246,6 @@ def generate_module_layout(polygon_wgs84, surface_azimuth_north, module_w, modul
     ]                                                       # 계산이 끝난 모듈들을 다시 원래 방향으로 회전시키고, 위경도 좌표계로 되돌림 (지도에 표시하기 위함)
     return modules_wgs84, len(modules_rot), len(modules_rot) * watt / 1000.0        # 모듈 폴리곤 목록, 개수, 총 kW
 
-# 용마루형 지붕 전체 파이프라인: 방향 계산 -> 분할 -> 사면별 배치 (현재 UI 로직에서는 직접 안 쓰이고, 아래 버튼 콜백 안에서 각 단계를 풀어서 다시 호출하고 있음 - 중복 로직 주의)
-def generate_gable_layout(polygon_wgs84, module_w, module_h, margin, watt):
-    ridge_az = get_ridge_azimuth(polygon_wgs84)
-    s1_s, s2_s = get_roof_slope_azimuths(ridge_az)
-    s1_n, s2_n = (s1_s + 180) % 360, (s2_s + 180) % 360
-
-    p1, p2 = split_polygon_by_ridge(polygon_wgs84, ridge_az)
-    m1, c1, kw1 = generate_module_layout(p1, s1_n, module_w, module_h, margin, watt)
-    m2, c2, kw2 = generate_module_layout(p2, s2_n, module_w, module_h, margin, watt)
-
-    return m1 + m2, c1, kw1, c2, kw2
-
 
 # ------------------------------------------------------------
 # 6. 시각화 (위성사진 위에 결과 겹쳐 그리기)
@@ -353,7 +339,6 @@ if st.button("분석 및 모듈 배치 실행"):
         try:
             polygon, props = get_building_polygon(lat, lon)                     # 좌표 -> 건물 폴리곤 조회
             ridge_az = get_ridge_azimuth(polygon)                               # 용마루 방향(북 기준) 계산
-            slope1, slope2 = get_roof_slope_azimuths(ridge_az)                  # (이 변수는 아래에서 다시 s1_s, s2_s로 중복 계산되며 실제로는 안 쓰임 - 정리 대상)
             ratio = check_aspect_ratio(polygon)                                 # 장변/단변 비율 (자동판정 및 신뢰도 표시용)
             s1_s, s2_s = get_roof_slope_azimuths(ridge_az)                      # 사면 A/B 방위각 (남쪽 기준) - 위 slope1,slope2와 동일한 계산 중복
             s1_n, s2_n = (s1_s + 180) % 360, (s2_s + 180) % 360                 # 모듈 배치 함수에 넘길 북쪽 기준 방위각
