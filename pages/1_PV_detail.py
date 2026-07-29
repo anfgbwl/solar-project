@@ -85,8 +85,10 @@ def run_pv_system(tilt, azimuth_south, weather, site, system_kw, gamma_pdc, modu
 st.subheader("📊 경사각 × 방위각 연간 발전량 히트맵")
 
 col_a, col_b = st.columns(2)
-tilt_min, tilt_max, tilt_step = col_a.select_slider(
-    "경사각 범위(°)", options=list(range(0, 65, 5)), value=(0, 40)), 5
+tilt_min, tilt_max = col_a.select_slider(
+    "경사각 범위(°)", options=list(range(0, 65, 5)), value=(0, 40)
+)
+tilt_step = 5       # 고정값으로 별도 지정
 az_min, az_max = col_b.select_slider("방위각 범위(남=0, °)", options=list(range(-90, 100, 10)), value=(-90, 90))
 
 run_heatmap = st.button("히트맵 계산 실행 (다소 시간 소요)")
