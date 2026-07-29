@@ -1,0 +1,438 @@
+import streamlit as st                          # 웹 UI 프레임워크 (버튼, 슬라이더, 이미지 표시 등)
+import requests                                 # 카카오/브이월드 API에 HTTP 요청 보낼 때 사용
+import numpy as np                              # 벡터/각도 계산, 배열 연산
+import math                                     # 위경도-픽셀 변환 시 삼각함수 계산 시 사용
+import io                                       # API가 준 이미지 바이트를 PIL 이미지로 바로 읽는 용도
+from PIL import Image, ImageDraw                # 위상사진 위에 폴리곤/모듈 그리는 시각화 기능
+import matplotlib.pyplot as plt                 # 정밀 플롯용
+
+from pvlib import location, irradiance          # 태양 위치/일사량 계산**발전량 추정 엔진
+import pandas as pd                             # 시간대별 데이터 관리 DataFrame
+from functools import lru_cache                 # 데이터 속도 관리
+
+from pyproj import Transformer                                                      # 위경도-UTM 좌표계 변환기
+from shapely.geometry import shape, Polygon, MultiPolygon, box, LineString          # 도형(폴리곤/사각형/선분)
+from shapely.affinity import rotate as shapely_rotate                               # 폴리곤 회전
+from shapely.ops import transform as shapely_transform                              # 폴리곤 좌표계 변경
+from shapely.ops import split                                                       # 폴리곤 자르는 용도(용마루선)
+
+
+# API 키 설정
+KAKAO_REST_API_KEY = "3b0545d36adb734d199a3d683e9afabc"                             # 카카오 지오코딩 개인 API Key
+VWORLD_API_KEY = "E6BC6724-E010-3D7C-B6DD-FF06F832B729"                             # 브이월드 개인 API Key
+DOMAIN = "localhost"
+
+
+# 좌표 변환기: 생성 한번만, 재사용
+to_utm = Transformer.from_crs("EPSG:4326", "EPSG:32652", always_xy=True)            # 위경도(4326) -> UTM 52N(미터 단위, 한국 대부분 커버)
+to_wgs = Transformer.from_crs("EPSG:32652", "EPSG:4326", always_xy=True)            # 반대로 UTM -> 위경도 (결과를 다시 지도에 그릴 때 필요)
+
+
+#------------------------------------------------------------
+# 0. 태양 위치 / 일사량 계산 (pvlib 담당 구간)
+# ------------------------------------------------------------
+@st.cache_data(ttl=3600) # 같은 (lat, lon)으로 재호출되면 1시간 동안 캐시된 값을 그대로 반환 (Streamlit 재실행 구조에서 중복 계산 방지)
+def get_annual_clearsky_cached(lat: float, lon: float, year: int = 2025):
+    lat_r, lon_r = round(lat, 4), round(lon, 4)  # 좌표를 소수 4자리로 반올림 (미세한 좌표 차이로 캐시가 매번 안 걸리는 것 방지)
+    """위경도 기준 연간 청천공 일사량 + 태양위치 (캐싱해서 중복 계산 방지)"""
+    site = location.Location(lat, lon, tz="Asia/Seoul", altitude=0)                 # pvlib 지점 객체 생성 (시간대: 한국 표준시)
+    times = pd.date_range(f"{year}-01-01", f"{year}-12-31 23:00", freq="1h", tz="Asia/Seoul")
+    solpos = site.get_solarposition(times)                                          # 각 시간마다 태양 고도각/방위각 계산
+    clearsky = site.get_clearsky(times, model="ineichen")                           # 맑은 날 가정한 일사량(GHI/DNI/DHI) 추정 (Ineichen 모델)
+    df = pd.concat([solpos, clearsky], axis=1)                                      # 두 결과를 하나의 표로 합침
+    return df[df["apparent_elevation"] > 0]                                         # 태양이 지평선 아래(밤)인 시간대는 제외하고 반환
+
+
+def estimate_annual_yield_kwh_per_kw(lat, lon, tilt, surface_azimuth_south, performance_ratio=0.8):
+    """
+    특정 tilt/azimuth 조합의 연간 예상 발전량 (kWh / kW 설비용량 기준)
+    performance_ratio: 인버터 손실, 온도 손실, 배선 손실 등을 반영한 종합 효율 (실무 통상 0.75~0.85)
+    """
+    df = get_annual_clearsky_cached(lat, lon)                                       # 캐싱된 연간 일사량 데이터 가져오기
+    surface_azimuth_north = (surface_azimuth_south + 180) % 360                     # pvlib은 북=0 기준이라, 남쪽 기준 입력값을 북쪽 기준으로 변환
+
+    poa = irradiance.get_total_irradiance(                                          # 이 모듈 표면이 실제로 받는 일사량(POA, Plane of Array) 계산
+        surface_tilt=tilt,                                                          # 모듈 경사각
+        surface_azimuth=surface_azimuth_north,                                      # 모듈이 바라보는 방향(북 기준)
+        solar_zenith=df["apparent_zenith"],                                         # 태양 천정각(=90-고도각) 시계열
+        solar_azimuth=df["azimuth"],                                                # 태양 방위각 시계열
+        dni=df["dni"], ghi=df["ghi"], dhi=df["dhi"],                                # 직달/전천/산란 일사량
+        model="isotropic",                                                          # 하늘 확산광을 균일하다고 가정하는 단순 모델
+    )
+    annual_poa_kwh_m2 = poa["poa_global"].sum() / 1000  # 시간별 W/m²를 1년치 합산 후 Wh->kWh로 환산 (m²당 연간 일사에너지)
+    # 표준시험조건(1000W/m²)에서 1㎡가 곧 1kWp에 대응한다고 근사 -> POA(kWh/m²) 값을 그대로 kWh/kWp로 사용
+    return annual_poa_kwh_m2 * performance_ratio                                    # 실제 손실을 반영해 최종 kWh/kWp 산출
+
+
+def find_optimal_flat_orientation_fast(lat, lon, tilt_range=range(10, 36, 5), azimuth_range=range(-60, 61, 15)): 
+    # 평지붕(자유 배치)용: 여러 tilt/azimuth 조합 중 연간 발전량이 가장 높은 조합을 찾는 함수 (numpy 벡터화 버전)
+    df = get_annual_clearsky_cached(lat, lon)                                       # 캐싱된 연간 일사량 데이터
+
+    zenith = df["apparent_zenith"].to_numpy()                                       # pandas Series -> numpy 배열 (연산 속도 위해)
+    sun_az = df["azimuth"].to_numpy()
+    dni = df["dni"].to_numpy()
+    ghi = df["ghi"].to_numpy()
+    dhi = df["dhi"].to_numpy()
+
+    tilts = np.array(list(tilt_range))                                              # 후보 경사각들 (예: 10,15,20,25,30,35)
+    azimuths_south = np.array(list(azimuth_range))                                  # 후보 방위각들, 남쪽 기준 (예: -60~60, 15도 간격)
+    azimuths_north = (azimuths_south + 180) % 360                                   # pvlib 계산용으로 북쪽 기준 변환
+
+    # tilt x azimuth 모든 조합을 2차원 격자로 생성
+    tilt_grid, az_grid = np.meshgrid(tilts, azimuths_north, indexing="ij")
+    tilt_flat = tilt_grid.ravel()[:, None]                                          # (조합 수, 1) 형태로 펼침 - 아래서 시간축과 브로드캐스팅하기 위함
+    az_flat = az_grid.ravel()[:, None]                                              # (조합 수, 1)
+
+    poa = irradiance.get_total_irradiance(                                          # (조합 수, 1) x (1, 시간 수) 형태로 한 번에 모든 조합·모든 시간대 계산
+        surface_tilt=tilt_flat,
+        surface_azimuth=az_flat,
+        solar_zenith=zenith[None, :],                                               # (1, 시간 수)로 차원 맞춤
+        solar_azimuth=sun_az[None, :],
+        dni=dni[None, :], ghi=ghi[None, :], dhi=dhi[None, :],
+        model="isotropic",
+    )
+
+    annual_kwh_m2 = poa["poa_global"].sum(axis=1) / 1000                            # 각 조합별로 시간 축을 합산 -> 조합 수만큼의 연간 발전량 배열
+    best_idx = np.argmax(annual_kwh_m2)                                             # 그중 발전량이 최대인 조합의 인덱스
+
+    best_tilt = tilt_grid.ravel()[best_idx]                                         # 최적 경사각
+    best_az_south = azimuths_south[np.unravel_index(best_idx, tilt_grid.shape)[1]]  # 최적 방위각(남쪽 기준으로 다시 변환)
+    best_yield = annual_kwh_m2[best_idx]                                            # 최적 조합의 연간 kWh/kWp
+
+    return best_tilt, best_az_south, best_yield                                     # (경사각, 남쪽기준 방위각, kWh/kWp) 반환
+
+
+# ------------------------------------------------------------
+# 1. 카카오 API - 주소 -> 좌표 변환
+# ------------------------------------------------------------
+@st.cache_data(ttl=3600)  # 같은 주소 재검색 시 API 재호출 없이 캐시 반환
+def get_location_info(address):
+    url = "https://dapi.kakao.com/v2/local/search/address.json"
+    headers = {"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"}                    # 카카오는 Bearer가 아니라 KakaoAK 방식 인증
+    params = {"query": address}
+    res = requests.get(url, headers=headers, params=params, timeout=10)             # 10초 타임아웃 설정
+    if res.status_code == 200:
+        docs = res.json().get("documents", [])
+        if docs:
+            return float(docs[0]["y"]), float(docs[0]["x"]), docs[0]["address_name"]    # 위도, 경도, 정제된 주소명 반환
+    return None, None, None         # 검색 실패 시 3개 다 None (호출부에서 별도 예외처리는 안 돼 있음 - 주소 오탈자 시 이후 코드에서 에러날 수 있음)
+
+
+# ------------------------------------------------------------
+# 2. VWorld API - 좌표 -> 건물 폴리곤(외곽선) 조회
+# ------------------------------------------------------------
+@st.cache_data(ttl=3600)
+def get_building_polygon(lat: float, lon: float):
+    url = "https://api.vworld.kr/req/data"
+    params = {
+        "service": "data", "request": "GetFeature", "data": "LT_C_SPBD",            # LT_C_SPBD = 건물통합정보 레이어ID (실제 확인된 값)
+        "key": VWORLD_API_KEY, "domain": DOMAIN,
+        "geomFilter": f"POINT({lon} {lat})", "format": "json",                      # 이 좌표를 포함하는 건물 검색
+        "geometry": "true", "crs": "EPSG:4326", "size": "10",
+    }
+    res = requests.get(url, params=params)
+    data = res.json()
+    if data.get("response", {}).get("status") != "OK":                              # VWorld는 HTTP 200이어도 status 필드로 성공/실패 구분함
+        raise ValueError("건물 폴리곤 조회 실패 (VWorld API)")
+
+    features = data["response"]["result"]["featureCollection"]["features"]
+    if not features:
+        raise ValueError("해당 좌표를 포함하는 건물을 찾을 수 없습니다.")
+
+    props = features[0]["properties"]                                               # 건물명, 층수 등 속성 정보
+    geometry = shape(features[0]["geometry"])                                       # GeoJSON -> shapely 도형 객체로 변환
+    if isinstance(geometry, MultiPolygon):                                          # 건물이 여러 조각으로 분리돼 있으면
+        geometry = max(geometry.geoms, key=lambda p: p.area)                        # 그중 면적이 가장 큰 조각만 대표로 사용
+    
+    return geometry, props
+
+
+# ------------------------------------------------------------
+# 3. 용마루 방향 / 지붕 사면 방위각 / 형태 판정
+# ------------------------------------------------------------
+def get_ridge_azimuth(polygon: Polygon):                                            # 건물 폴리곤의 최소외접사각형을 구해서, 가장 긴 변의 방향을 용마루 방향으로 근사
+    mbr = polygon.minimum_rotated_rectangle                                         # 폴리곤을 감싸는 최소 회전 사각형
+    coords = list(mbr.exterior.coords)[:-1]                                         # 마지막 점은 첫 점과 중복이라 제외 (사각형이라 4개 좌표)
+    edges = []
+    for i in range(4):
+        p1, p2 = np.array(coords[i]), np.array(coords[(i + 1) % 4])                 # 사각형의 4개 변을 순서대로 순회
+        edges.append((np.linalg.norm(p2 - p1), p1, p2))                             # (변의 길이, 시작점, 끝점) 저장
+    edges.sort(key=lambda e: e[0], reverse=True)                                    # 길이 기준 내림차순 정렬
+    _, p1, p2 = edges[0]                                                            # 가장 긴 변 = 장축(용마루로 간주)
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]                                           # 장축의 방향 벡터 (경도차, 위도차)
+    return (np.degrees(np.arctan2(dx, dy)) + 360) % 360 % 180                       # 북 기준 방위각으로 변환 후 0~180도로 정규화 (180도 대칭이므로)
+
+def get_roof_slope_azimuths(ridge_azimuth_north: float):                            # 용마루 방향에 따라 수직인 두 방향이 지붕의 양쪽 사면이 바라보는 방향이 됨
+    s1_n = (ridge_azimuth_north + 90) % 360                                         # 사면 A: 용마루에서 시계방향으로 90도
+    s2_n = (ridge_azimuth_north - 90) % 360                                         # 사면 B: 용마루에서 반시계방향으로 90도 (사면 A의 반대편)
+    to_s = lambda az: (az - 180 + 180) % 360 - 180                                  # 북쪽 기준 각도를 남쪽 기준(-180~180)으로 변환하는 람다
+    return to_s(s1_n), to_s(s2_n)                                                   # 사면A 남쪽기준 방위각, 사면B 남쪽기준 방위각
+
+def check_aspect_ratio(polygon):                                # 건물의 장변/단변 비율을 구해서, 이 값이 낮으면(정사각형에 가까우면) 용마루 판정을 신뢰하기 어렵다는 지표로 사용
+    mbr = polygon.minimum_rotated_rectangle
+    coords = list(mbr.exterior.coords)[:-1]
+    lengths = [np.linalg.norm(np.array(coords[i]) - np.array(coords[(i + 1) % 4])) for i in range(4)]
+    lengths.sort(reverse=True)
+    return lengths[0] / lengths[2]                              # 마주보는 변끼리는 길이가 같으므로, 0번째(장변)/2번째(단변) = 종횡비
+
+
+# ------------------------------------------------------------
+# 4. 좌표계/도형 변환 헬퍼
+# ------------------------------------------------------------
+def latlon_to_pixel(lat, lon, center_lat, center_lon, zoom, img_w, img_h):                  # 위경도를 정적맵 이미지 위의 픽셀 좌표로 변환
+    def project(lat, lon, zoom):
+        siny = min(max(math.sin(math.radians(lat)), -0.9999), 0.9999)                       # 극지방 근처 발산 방지용으로 값 범위 제한
+        x = 256 * (0.5 + lon / 360) * (2 ** zoom)                                           # 경도 -> 전체 지도 픽셀 x좌표
+        y = 256 * (0.5 - math.log((1 + siny) / (1 - siny)) / (4 * math.pi)) * (2 ** zoom)   # 위도 -> 전체 지도 픽셀 y좌표 (메르카토르 투영)
+        return x, y
+    cx_w, cy_w = project(center_lat, center_lon, zoom)                                      # 이미지 중심(=조회 좌표)의 전체지도 픽셀 위치
+    px_w, py_w = project(lat, lon, zoom)                                                    # 변환하려는 지점의 전체지도 픽셀 위치
+    return img_w / 2 + (px_w - cx_w), img_h / 2 + (py_w - cy_w)                             # 중심 기준 상대좌표로 변환해서 실제 이미지 내 픽셀 위치 산출
+
+def polygon_to_utm(p): return shapely_transform(lambda x, y: to_utm.transform(x, y), p)     # 폴리곤 전체를 위경도->UTM(미터)로 일괄 변환
+def polygon_to_wgs84(p): return shapely_transform(lambda x, y: to_wgs.transform(x, y), p)   # 반대로 UTM->위경도로 일괄 변환
+
+
+# ------------------------------------------------------------
+# 5. 지붕 분할 및 모듈 격자 배치 로직
+# ------------------------------------------------------------
+def split_polygon_by_ridge(polygon_wgs84: Polygon, ridge_azimuth_north: float):         # 건물 폴리곤을 용마루 선을 기준으로 두 개의 지붕 사면 폴리곤으로 잘라냄
+    poly_m = polygon_to_utm(polygon_wgs84)                                              # 미터 단위 좌표계로 변환 (거리 계산 정확도를 위해)
+    centroid = poly_m.centroid                                                          # 폴리곤 중심점 (용마루선이 지나갈 기준점)
+    diag = ((poly_m.bounds[2] - poly_m.bounds[0])**2 + (poly_m.bounds[3] - poly_m.bounds[1])**2)**0.5       # 폴리곤 대각선 길이
+    rad = np.radians(ridge_azimuth_north)
+    dx, dy = diag * np.sin(rad), diag * np.cos(rad)                                                         # 용마루 방향의 단위벡터 x 충분히 긴 길이
+    ridge_line = LineString([(centroid.x - dx, centroid.y - dy), (centroid.x + dx, centroid.y + dy)])       # 중심을 지나며 폴리곤을 완전히 관통하는 직선 생성
+    
+    pieces = list(split(poly_m, ridge_line).geoms)                                                          # 이 직선으로 폴리곤을 자름
+    if len(pieces) != 2:
+        raise ValueError(f"용마루 분할 실패 (조각 수: {len(pieces)}개)")                                        # 비정형 건물이면 2개로 안 나뉠 수 있음 -> 에러로 처리
+
+    slope1_north = (ridge_azimuth_north + 90) % 360                                                         # 사면 A가 바라보는 방향(북 기준)
+    rad1 = np.radians(slope1_north)
+    slope1_dir = np.array([np.sin(rad1), np.cos(rad1)])                                                     # 사면 A 방향의 단위벡터
+    vec_a = np.array([pieces[0].centroid.x - centroid.x, pieces[0].centroid.y - centroid.y])                # 첫 번째 조각이 중심에서 어느 쪽에 있는지
+
+    # 내적이 양수면(같은 방향이면) 첫 조각이 사면A, 아니면 반대로 배정
+    p1, p2 = (pieces[0], pieces[1]) if np.dot(vec_a, slope1_dir) > 0 else (pieces[1], pieces[0])
+    return polygon_to_wgs84(p1), polygon_to_wgs84(p2)                                   # 다시 위경도로 변환해서 반환 (이후 다른 함수들과 좌표계 통일)
+
+# 폴리곤 안에 지정 방위각 방향으로 모듈을 격자로 채워 넣는 핵심 함수
+def generate_module_layout(polygon_wgs84, surface_azimuth_north, module_w, module_h, margin, watt):
+    poly_m = polygon_to_utm(polygon_wgs84)                  # 미터 좌표계로 변환
+    poly_m_inset = poly_m.buffer(-margin)                   # 가장자리 이격거리만큼 폴리곤을 안쪽으로 축소
+    if poly_m_inset.is_empty:                               # 이격거리가 건물 크기보다 크면 배치 공간이 아예 없어짐
+        return [], 0, 0.0
+
+    centroid = poly_m_inset.centroid
+    poly_rot = shapely_rotate(poly_m_inset, -surface_azimuth_north, origin=centroid, use_radians=False)
+    # ↑ 배치 방향만큼 폴리곤을 반대로 회전시켜서, 회전된 좌표계 안에서는 모듈을 그냥 수평/수직 격자로 채우면 되게 만듦
+    
+    minx, miny, maxx, maxy = poly_rot.bounds                # 회전된 폴리곤의 경계 상자
+    step_x, step_y = module_w + 0.02, module_h + 0.02       # 모듈 크기 + 2cm 간격을 한 스텝으로 (하드코딩된 값, 사이드바 입력과 무관)
+    modules_rot = []
+    
+    y = miny
+    while y + module_h <= maxy:                             # 세로 방향으로 한 줄씩 내려가며
+        x = minx
+        while x + module_w <= maxx:                         # 가로 방향으로 한 칸씩 이동하며
+            cell = box(x, y, x + module_w, y + module_h)    # 모듈 하나 크기의 사각형 생성
+            if poly_rot.contains(cell):                     # 이 사각형이 지붕 폴리곤 안에 완전히 들어가면
+                modules_rot.append(cell)                    # 배치 목록에 추가
+            x += step_x
+        y += step_y
+
+    modules_wgs84 = [
+        polygon_to_wgs84(shapely_rotate(c, surface_azimuth_north, origin=centroid, use_radians=False))
+        for c in modules_rot
+    ]                                                       # 계산이 끝난 모듈들을 다시 원래 방향으로 회전시키고, 위경도 좌표계로 되돌림 (지도에 표시하기 위함)
+    return modules_wgs84, len(modules_rot), len(modules_rot) * watt / 1000.0        # 모듈 폴리곤 목록, 개수, 총 kW
+
+# 용마루형 지붕 전체 파이프라인: 방향 계산 -> 분할 -> 사면별 배치 (현재 UI 로직에서는 직접 안 쓰이고, 아래 버튼 콜백 안에서 각 단계를 풀어서 다시 호출하고 있음 - 중복 로직 주의)
+def generate_gable_layout(polygon_wgs84, module_w, module_h, margin, watt):
+    ridge_az = get_ridge_azimuth(polygon_wgs84)
+    s1_s, s2_s = get_roof_slope_azimuths(ridge_az)
+    s1_n, s2_n = (s1_s + 180) % 360, (s2_s + 180) % 360
+
+    p1, p2 = split_polygon_by_ridge(polygon_wgs84, ridge_az)
+    m1, c1, kw1 = generate_module_layout(p1, s1_n, module_w, module_h, margin, watt)
+    m2, c2, kw2 = generate_module_layout(p2, s2_n, module_w, module_h, margin, watt)
+
+    return m1 + m2, c1, kw1, c2, kw2
+
+
+# ------------------------------------------------------------
+# 6. 시각화 (위성사진 위에 결과 겹쳐 그리기)
+# ------------------------------------------------------------
+@st.cache_data(ttl=3600)
+def get_satellite_image(lat, lon):
+    url = "https://api.vworld.kr/req/image"
+    params = {
+        "service": "image", "request": "getmap", "key": VWORLD_API_KEY,
+        "domain": DOMAIN, "center": f"{lon},{lat}", "zoom": "18",                   # zoom은 7~18 범위만 허용됨 (18=최대 확대)
+        "size": "500,500", "format": "png", "basemap": "PHOTO",                     # basemap=PHOTO -> 항공/위성사진
+    }
+    res = requests.get(url, params=params)
+    if "image" in res.headers.get("Content-Type", ""):                              # 응답이 진짜 이미지인지 확인 (에러 시 JSON이 오므로 이 체크가 중요)
+        return Image.open(io.BytesIO(res.content)).convert("RGB")
+    return None
+
+def draw_ridge_overlay(base_img, ridge_az):                                         # 위성사진 중심에 십자선 + 용마루 방향선(노란 직선)을 그려 육안 검증용으로 사용
+    img = base_img.copy()                                                           # 원본 훼손 방지를 위해 복사본에 그림
+    draw = ImageDraw.Draw(img)
+    w, h = img.size     
+    cx, cy = w // 2, h // 2                                                         # 이미지 중심 = 조회한 좌표 위치 (center 파라미터로 요청했으므로)
+    draw.line([(cx - 15, cy), (cx + 15, cy)], fill="red", width=3)                  # 십자선 가로
+    draw.line([(cx, cy - 15), (cx, cy + 15)], fill="red", width=3)                  # 십자선 세로
+    
+    rad = math.radians(ridge_az)
+    dx, dy = 200 * math.sin(rad), -200 * math.cos(rad)                              # 북=0 기준 각도를 이미지 좌표계(위=북쪽, y축 반대)로 변환
+    draw.line([(cx - dx, cy - dy), (cx + dx, cy + dy)], fill="yellow", width=4)     # 중심을 지나는 방향선
+    return img
+
+def draw_polygon_overlay(base_img, polygon, center_lat, center_lon):                # 실제 건물 폴리곤 외곽선(빨강)과 장축 판정용 최소외접사각형(노랑)을 이미지 위에 그림
+    img = base_img.copy()
+    draw = ImageDraw.Draw(img)
+    w, h = img.size
+    px_coords = [latlon_to_pixel(lat, lon, center_lat, center_lon, 18, w, h) for lon, lat in polygon.exterior.coords]
+    draw.line(px_coords, fill="red", width=4)
+    
+    mbr_coords = [latlon_to_pixel(lat, lon, center_lat, center_lon, 18, w, h) for lon, lat in polygon.minimum_rotated_rectangle.exterior.coords]
+    draw.line(mbr_coords, fill="yellow", width=3)
+    return img
+
+def draw_modules_overlay(base_img, modules_wgs84, center_lat, center_lon):          # 배치된 모듈 하나하나를 위성사진 위에 빨간 사각형으로 그림 (모듈이 작으면 다닥다닥 붙어 뭉쳐 보일 수 있음 - 시각적 한계)
+    img = base_img.copy()
+    draw = ImageDraw.Draw(img)
+    w, h = img.size
+    for m in modules_wgs84:
+        px = [latlon_to_pixel(lat, lon, center_lat, center_lon, 18, w, h) for lon, lat in m.exterior.coords]
+        draw.polygon(px, outline="red", width=2)
+    return img
+
+
+# ============================================================
+# STREAMLIT UI 영역 - 여기부터는 위젯 배치와 버튼 눌렀을 때의 흐름
+# ============================================================
+st.set_page_config(page_title="PV 모듈 자동배치", layout="wide")                # 브라우저 탭 제목, 화면 넓게 사용
+
+# ---- 사이드바 입력 위젯들 ----
+st.sidebar.image("hanbit_logo.svg")                                           # 로고 이미지 (실행 경로에 파일이 없으면 에러날 수 있음 - 상대경로 주의)
+st.sidebar.header("모듈 배치 설정")
+module_w = st.sidebar.number_input("모듈 가로(m)", value=1.0, step=0.1)         # 모듈 가로 길이 입력 (기본 1.0m)
+module_h = st.sidebar.number_input("모듈 세로(m)", value=2.0, step=0.1)         # 모듈 세로 길이 입력 (기본 2.0m)
+margin = st.sidebar.number_input("지붕 이격거리(m)", value=0.5, step=0.1)       # 지붕 가장자리에서 얼마나 띄울지 (유지보수/소방 통로용)
+watt = st.sidebar.number_input("모듈 1장당 용량(W)", value=450, step=10)        # 모듈 1장의 정격 출력
+tilt_input = st.sidebar.number_input("지붕 경사각(tilt, °)", value=15.0, step=1.0, 
+                                     help="박공지붕은 실측/도면상 경사각, 평지붕은 무시되고 자동 최적화됩니다.")
+# ↑ 박공지붕일 때 발전량 계산에 쓰이는 경사각. 평지붕은 아래 로직에서 opt_tilt로 별도 계산되므로 이 값은 무시됨
+
+# ---- 메인 화면 ----
+st.title("태양광 모듈 자동 배치")
+
+# 주소 입력창
+address = st.text_input("건물 주소:", placeholder="주소를 입력하세요.")             # 사용자가 주소를 입력하는 텍스트박스
+
+st.subheader("지붕 타입 및 용마루 설정")
+roof_option = st.radio(                                                         # 지붕 형태를 사용자가 직접 고르는 라디오버튼 (CV 자동인식 대신 택한 방식)
+    "지붕 구조를 선택하세요:",
+    options=[
+        "일반 옥상형 / 평지붕 (전체 풀(Full) 배치)",
+        "박공지붕 (용마루 2사면 분할 배치)",
+        "자동 판정 (가로/세로 비율 기준)"
+    ],
+    index=0                                                                     # 기본 선택값 = 첫 번째(평지붕)
+)
+st.divider()
+
+# ---- 버튼을 누르면 아래 블록 전체가 실행됨 ----
+if st.button("분석 및 모듈 배치 실행"):
+    lat, lon, addr_name = get_location_info(address)                            # 입력 주소 -> 좌표 변환
+
+    with st.spinner("주소 및 건물 데이터 분석 중..."):                              # 처리 중 로딩 스피너 표시
+        try:
+            polygon, props = get_building_polygon(lat, lon)                     # 좌표 -> 건물 폴리곤 조회
+            ridge_az = get_ridge_azimuth(polygon)                               # 용마루 방향(북 기준) 계산
+            slope1, slope2 = get_roof_slope_azimuths(ridge_az)                  # (이 변수는 아래에서 다시 s1_s, s2_s로 중복 계산되며 실제로는 안 쓰임 - 정리 대상)
+            ratio = check_aspect_ratio(polygon)                                 # 장변/단변 비율 (자동판정 및 신뢰도 표시용)
+            s1_s, s2_s = get_roof_slope_azimuths(ridge_az)                      # 사면 A/B 방위각 (남쪽 기준) - 위 slope1,slope2와 동일한 계산 중복
+            s1_n, s2_n = (s1_s + 180) % 360, (s2_s + 180) % 360                 # 모듈 배치 함수에 넘길 북쪽 기준 방위각
+
+            # ---- 지붕 형태 최종 판정 ----
+            if "박공지붕" in roof_option or (roof_option.startswith("자동") and ratio >= 1.2):      
+                is_gable = True                                                 # 박공지붕을 골랐거나, 자동판정에서 비율이 1.2 이상이면 박공지붕으로 처리
+            else:
+                is_gable = False                                                # 평지붕 선택 또는 자동판정에서 비율이 낮으면(정사각형에 가까우면) 평지붕으로 처리
+
+            if is_gable:
+                # ---- 박공지붕 경로: 폴리곤을 둘로 쪼개서 각 사면에 따로 모듈 배치 ----
+                p1, p2 = split_polygon_by_ridge(polygon, ridge_az)
+                m1, c1, kw1 = generate_module_layout(p1, s1_n, module_w, module_h, margin, watt)
+                m2, c2, kw2 = generate_module_layout(p2, s2_n, module_w, module_h, margin, watt)
+
+                # 각 사면의 실제 방위각으로 예상 발전량(kWh/년) 계산 - tilt는 사용자가 입력한 실측값 사용
+                yield1 = estimate_annual_yield_kwh_per_kw(lat, lon, tilt_input, s1_s) * kw1
+                yield2 = estimate_annual_yield_kwh_per_kw(lat, lon, tilt_input, s2_s) * kw2
+
+                all_modules = m1 + m2                                           # 두 사면의 모듈을 합쳐서 지도에 한 번에 표시
+                total_c, total_kw = c1 + c2, kw1 + kw2                          # 총 모듈 수, 총 설비용량
+                total_yield_kwh = yield1 + yield2                               # 총 연간 예상 발전량
+                detected_type = "박공지붕 (용마루 2사면)"
+
+            else:
+                # ---- 평지붕 경로: 건물 방향과 무관하게 pvlib으로 최적 방향/각도를 탐색 ----
+                opt_tilt, opt_azimuth_south, yield_per_kw = find_optimal_flat_orientation_fast(lat, lon)
+                opt_azimuth_north = (opt_azimuth_south + 180) % 360
+
+                all_modules, total_c, total_kw = generate_module_layout(polygon, opt_azimuth_north, module_w, module_h, margin, watt)
+                total_yield_kwh = yield_per_kw * total_kw                       # kWh/kWp x 총 kWp = 총 연간 kWh
+                detected_type = "일반 옥상형 / 평지붕 (전체 풀배치)"
+
+                st.info(f"평지붕 최적 방위각(남 기준): {opt_azimuth_south:.0f}°, 최적 경사각: {opt_tilt}°로 자동 설정됨")
+
+            # ---- 결과 표시 ----
+            st.metric("예상 연간 발전량", f"{total_yield_kwh:,.0f} kWh/년")            # 천단위 콤마, 소수점 없이 표시
+            
+            st.success(f"📍 선택된 주소: **{addr_name}**")
+            
+            col1, col2, col3, col4 = st.columns(4)                                  # 4개 칸으로 나눠서 핵심 지표 나열
+            col1.metric("적용된 지붕 형태", detected_type)
+            col2.metric("총 모듈 배치 수량", f"{total_c} 장")
+            col3.metric("예상 총 설비용량", f"{total_kw:.2f} kW")
+            col4.metric("건물 가로/세로 비율", f"{ratio:.2f}")
+
+            st.divider()
+
+            st.subheader("지붕 및 사면별 분석 결과")
+            if is_gable:
+                st.write(f"- **사면 A:** {c1}장 ({kw1:.2f} kW)")
+                st.write(f"- **사면 B:** {c2}장 ({kw2:.2f} kW)")
+            else:
+                st.write(f"- **전체 지붕 일괄 배치:** {total_c}장 ({total_kw:.2f} kW)")
+                if ratio < 1.2:                                                                     # 자동판정이 아니어도, 비율이 낮은데 사용자가 수동으로 평지붕을 골랐을 때 참고 안내
+                    st.info("💡 건물의 가로/세로 비율이 1:1에 가까워 평지붕 형태로 자동 판단되었습니다.")
+
+            st.divider()
+
+            st.subheader(" 결과")
+            base_img = get_satellite_image(lat, lon)                                                # 검증용 위성사진 다운로드 (캐싱됨)
+
+            if base_img:
+                img_ridge = draw_ridge_overlay(base_img, ridge_az)                                  # 용마루 방향선 오버레이
+                img_poly = draw_polygon_overlay(base_img, polygon, lat, lon)                        # 건물 폴리곤 오버레이
+                img_modules = draw_modules_overlay(base_img, all_modules, lat, lon)                 # 모듈 배치 오버레이
+
+                tab1, tab2, tab3, tab4 = st.tabs(["모듈 풀배치 결과", "건물 외곽 테두리", "지붕 장축 방향", "원본 위성사진"])
+                # ↑ 4개의 탭으로 나눠서 결과 이미지를 각각 보여줌 (한 화면에 다 띄우지 않고 클릭해서 전환)
+                
+                with tab1:
+                    st.image(img_modules, caption=f"최종 배치 결과 ({total_c}장)", use_container_width=True)
+                with tab2:
+                    st.image(img_poly, caption="건물 외곽선(빨간선) 및 Minimum Bounding Box(노란선)", use_container_width=True)
+                with tab3:
+                    st.image(img_ridge, caption=f"중심점 및 장축 방위각 ({ridge_az:.1f}°)", use_container_width=True)
+                with tab4:
+                    st.image(base_img, caption="VWorld 18레벨 원본 위성사진", use_container_width=True)
+
+        except Exception as e:
+            st.error(f"⚠️ 분석 오류: {e}")                  # 좌표 조회 실패, 건물 못 찾음 등 모든 예외를 여기서 한 번에 처리해 화면에 표시
