@@ -56,6 +56,14 @@ availability = st.sidebar.slider("가동률(정비/고장 등)", 90.0, 100.0, 98
 
 total_loss_pct = 100 * (1 - (1-soiling/100)*(1-shading/100)*(1-mismatch/100)*(1-wiring/100)*(1-(100-availability)/100))
 
+# ---- PR(성능비) 역산 검증 ----
+theoretical_pr = (1-soiling/100)*(1-shading/100)*(1-mismatch/100)*(1-wiring/100)*(inverter_eff/100)*(availability/100)
+st.sidebar.metric("종합 PR(성능비) 추정", f"{theoretical_pr*100:.1f}%")
+if not (0.70 <= theoretical_pr <= 0.90):
+    st.sidebar.warning("⚠️ 일반적인 PR 범위(70~90%)를 벗어남 — 손실 파라미터 재검토 필요")
+else:
+    st.sidebar.caption("✅ 통상적인 PR 범위 안")
+
 
 def run_pv_system(tilt, azimuth_south, weather, site, system_kw, gamma_pdc, module_type, total_loss_pct):
     """특정 tilt/azimuth 조합에 대해 ModelChain으로 전체 시뮬레이션 실행"""
@@ -112,6 +120,21 @@ if run_heatmap:
 
     progress.empty()
 
+    best_idx = np.unravel_index(np.argmax(results), results.shape)
+    # ---- 계산 결과를 세션에 저장만 하고, 화면 표시는 아래로 위임 ----
+    st.session_state["heatmap_results"] = results
+    st.session_state["heatmap_tilts"] = tilts
+    st.session_state["heatmap_azimuths"] = azimuths
+    st.session_state["heatmap_best"] = (tilts[best_idx[0]], azimuths[best_idx[1]])
+    st.session_state["heatmap_best_yield"] = results[best_idx]
+
+# ---- 표시는 버튼과 무관하게, 세션에 결과가 있으면 항상 그림 ----
+if "heatmap_results" in st.session_state:
+    results = st.session_state["heatmap_results"]
+    tilts = st.session_state["heatmap_tilts"]
+    azimuths = st.session_state["heatmap_azimuths"]
+    best_tilt, best_az = st.session_state["heatmap_best"]
+
     fig = go.Figure(data=go.Heatmap(
         z=results, x=azimuths, y=tilts,
         colorscale="YlOrRd",
@@ -120,12 +143,66 @@ if run_heatmap:
     fig.update_layout(xaxis_title="방위각(남=0°)", yaxis_title="경사각(°)", height=500)
     st.plotly_chart(fig, use_container_width=True)
 
-    best_idx = np.unravel_index(np.argmax(results), results.shape)
-    best_tilt, best_az = tilts[best_idx[0]], azimuths[best_idx[1]]
-    st.success(f"✅ 최적 조합: 경사각 {best_tilt}°, 방위각(남 기준) {best_az}° → 연간 {results[best_idx]:,.0f} kWh")
+    st.success(f"✅ 최적 조합: 경사각 {best_tilt}°, 방위각(남 기준) {best_az}° → "
+               f"연간 {st.session_state['heatmap_best_yield']:,.0f} kWh")
 
-    st.session_state["heatmap_best"] = (best_tilt, best_az)
+def sanity_check_pv_results(weather, site, system_kw, gamma_pdc, module_type):
+    """물리적으로 당연히 성립해야 하는 관계들을 자동 검증"""
+    test_cases = [
+        (0, 0, "수평(tilt=0)"),
+        (30, 0, "정남 30도(기대 최적권)"),
+        (30, 90, "정동 30도"),
+        (90, 0, "수직 정남"),
+    ]
 
+    results = {}
+    for tilt, az, label in test_cases:
+        mc = run_pv_system(tilt, az, weather, site, system_kw, gamma_pdc, module_type, 0)
+        results[label] = mc.results.ac.sum() / 1000 / system_kw  # specific yield
+
+    checks = [
+        ("정남30도 > 수평 (남향 경사가 수평보다 유리해야 함)",
+         results["정남 30도(기대 최적권)"] > results["수평(tilt=0)"]),
+        ("정남30도 > 정동30도 (같은 각도면 남향이 동향보다 유리해야 함)",
+         results["정남 30도(기대 최적권)"] > results["정동 30도"]),
+        ("정남30도 > 수직 (한국 위도에서 90도 수직은 비효율적이어야 함)",
+         results["정남 30도(기대 최적권)"] > results["수직 정남"]),
+    ]
+
+    return results, checks
+
+
+st.divider()
+st.subheader("🔎 내부 일관성 검증 (Sanity Check)")
+st.caption("물리적으로 당연히 성립해야 하는 관계들이 실제로 성립하는지 확인합니다.")
+
+if st.button("검증 실행"):
+    with st.spinner("검증용 시뮬레이션 실행 중..."):
+        results, checks = sanity_check_pv_results(weather, site, system_kw, gamma_pdc, module_type)
+
+    st.session_state["sanity_results"] = results
+    st.session_state["sanity_checks"] = checks
+
+if "sanity_results" in st.session_state:
+    results = st.session_state["sanity_results"]
+    checks = st.session_state["sanity_checks"]
+
+    result_cols = st.columns(len(results))
+    for col, (label, value) in zip(result_cols, results.items()):
+        col.metric(label, f"{value:,.0f} kWh/kWp")
+
+    st.write("")
+    all_passed = True
+    for name, passed in checks:
+        st.write(f"{'✅' if passed else '❌'} {name}")
+        if not passed:
+            all_passed = False
+
+    if all_passed:
+        st.success("모든 검증 통과 — 물리적으로 타당한 결과입니다.")
+    else:
+        st.error("일부 검증 실패 — 로직 재점검이 필요합니다.")
+        
 
 # ---- 4. 특정 조합 상세 분석 (월별 발전량, 손실 breakdown) ----
 st.divider()
@@ -138,34 +215,53 @@ sel_az = st.slider("분석할 방위각(남=0, °)", -90, 90, default_az)
 if st.button("상세 분석 실행"):
     mc = run_pv_system(sel_tilt, sel_az, weather, site, system_kw, gamma_pdc, module_type, total_loss_pct)
 
-    ac = mc.results.ac / 1000  # kW
+    ac = mc.results.ac / 1000
     annual_kwh = ac.sum()
     monthly = ac.resample("M").sum()
+    specific_yield = annual_kwh / system_kw
 
-    col1, col2, col3 = st.columns(3)
-    col1.metric("연간 발전량", f"{annual_kwh:,.0f} kWh")
-    col2.metric("kWp당 발전량 (specific yield)", f"{annual_kwh/system_kw:,.0f} kWh/kWp")
-    col3.metric("적용 총 손실률", f"{total_loss_pct:.1f}%")
-
-    # 월별 발전량 바 차트
-    fig_month = px.bar(
-        x=monthly.index.strftime("%-m월"), y=monthly.values,
-        labels={"x": "월", "y": "발전량 (kWh)"},
-        title="월별 예상 발전량",
-    )
-    st.plotly_chart(fig_month, use_container_width=True)
-
-    # 셀 온도 vs 대기온도 비교 (온도손실 체감용)
+    temp_df = None
     if hasattr(mc.results, "cell_temperature"):
         temp_df = pd.DataFrame({
             "대기온도": weather["temp_air"],
             "모듈 셀온도": mc.results.cell_temperature,
         }).resample("D").mean()
+        temp_df.index = [f"{d.month}/{d.day}" for d in temp_df.index]
+
+    # ---- 세션에 저장 ----
+    st.session_state["detail_annual_kwh"] = annual_kwh
+    st.session_state["detail_specific_yield"] = specific_yield
+    st.session_state["detail_monthly"] = monthly
+    st.session_state["detail_temp_df"] = temp_df
+    st.session_state["detail_total_loss_pct"] = total_loss_pct
+
+# ---- 표시는 세션 기준 ----
+if "detail_annual_kwh" in st.session_state:
+    annual_kwh = st.session_state["detail_annual_kwh"]
+    specific_yield = st.session_state["detail_specific_yield"]
+    monthly = st.session_state["detail_monthly"]
+    temp_df = st.session_state["detail_temp_df"]
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("연간 발전량", f"{annual_kwh:,.0f} kWh")
+    col2.metric("kWp당 발전량 (specific yield)", f"{specific_yield:,.0f} kWh/kWp")
+    col3.metric("적용 총 손실률", f"{st.session_state['detail_total_loss_pct']:.1f}%")
+
+    if 1000 <= specific_yield <= 1600:
+        st.success("✅ 국내 고정식 평균 범위(1,200~1,400 kWh/kWp) 근방 — 결과가 타당해 보입니다.")
+    else:
+        st.warning("⚠️ 국내 평균에서 많이 벗어남 — 입력값/로직 재확인 필요")
+
+    fig_month = px.bar(
+        x=[f"{d.month}월" for d in monthly.index], y=monthly.values,
+        labels={"x": "월", "y": "발전량 (kWh)"}, title="월별 예상 발전량",
+    )
+    st.plotly_chart(fig_month, use_container_width=True)
+
+    if temp_df is not None:
         fig_temp = px.line(temp_df, title="일별 평균 대기온도 vs 모듈 셀온도")
         st.plotly_chart(fig_temp, use_container_width=True)
 
-    # 손실 항목별 breakdown
-    st.subheader("손실 항목 breakdown")
     loss_data = {
         "오염(soiling)": soiling, "음영(shading)": shading,
         "모듈 불일치": mismatch, "배선손실": wiring,
