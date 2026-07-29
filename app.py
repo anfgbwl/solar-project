@@ -375,49 +375,86 @@ if st.button("분석 및 모듈 배치 실행"):
 
                 st.info(f"평지붕 최적 방위각(남 기준): {opt_azimuth_south:.0f}°, 최적 경사각: {opt_tilt}°로 자동 설정됨")
 
-            # ---- 결과 표시 ----
-            st.metric("예상 연간 발전량", f"{total_yield_kwh:,.0f} kWh/년")            # 천단위 콤마, 소수점 없이 표시
-            
-            st.success(f"📍 선택된 주소: **{addr_name}**")
-            
-            col1, col2, col3, col4 = st.columns(4)                                  # 4개 칸으로 나눠서 핵심 지표 나열
-            col1.metric("적용된 지붕 형태", detected_type)
-            col2.metric("총 모듈 배치 수량", f"{total_c} 장")
-            col3.metric("예상 총 설비용량", f"{total_kw:.2f} kW")
-            col4.metric("건물 가로/세로 비율", f"{ratio:.2f}")
-
-            st.divider()
-
-            st.subheader("지붕 및 사면별 분석 결과")
+            # ---- 여기서부터 핵심 수정: 계산 결과를 전부 세션에 저장 ----
+            st.session_state["analysis_done"] = True
+            st.session_state["addr_name"] = addr_name
+            st.session_state["lat"] = lat
+            st.session_state["lon"] = lon
+            st.session_state["polygon"] = polygon
+            st.session_state["ridge_az"] = ridge_az
+            st.session_state["ratio"] = ratio
+            st.session_state["is_gable"] = is_gable
+            st.session_state["detected_type"] = detected_type
+            st.session_state["all_modules"] = all_modules
+            st.session_state["total_c"] = total_c
+            st.session_state["total_kw"] = total_kw
+            st.session_state["total_yield_kwh"] = total_yield_kwh
+            st.session_state["s1_s"] = s1_s
+            st.session_state["s2_s"] = s2_s
             if is_gable:
-                st.write(f"- **사면 A:** {c1}장 ({kw1:.2f} kW)")
-                st.write(f"- **사면 B:** {c2}장 ({kw2:.2f} kW)")
+                st.session_state["c1"], st.session_state["kw1"] = c1, kw1
+                st.session_state["c2"], st.session_state["kw2"] = c2, kw2
             else:
-                st.write(f"- **전체 지붕 일괄 배치:** {total_c}장 ({total_kw:.2f} kW)")
-                if ratio < 1.2:                                                                     # 자동판정이 아니어도, 비율이 낮은데 사용자가 수동으로 평지붕을 골랐을 때 참고 안내
-                    st.info("💡 건물의 가로/세로 비율이 1:1에 가까워 평지붕 형태로 자동 판단되었습니다.")
-
-            st.divider()
-
-            st.subheader(" 결과")
-            base_img = get_satellite_image(lat, lon)                                                # 검증용 위성사진 다운로드 (캐싱됨)
-
-            if base_img:
-                img_ridge = draw_ridge_overlay(base_img, ridge_az)                                  # 용마루 방향선 오버레이
-                img_poly = draw_polygon_overlay(base_img, polygon, lat, lon)                        # 건물 폴리곤 오버레이
-                img_modules = draw_modules_overlay(base_img, all_modules, lat, lon)                 # 모듈 배치 오버레이
-
-                tab1, tab2, tab3, tab4 = st.tabs(["모듈 풀배치 결과", "건물 외곽 테두리", "지붕 장축 방향", "원본 위성사진"])
-                # ↑ 4개의 탭으로 나눠서 결과 이미지를 각각 보여줌 (한 화면에 다 띄우지 않고 클릭해서 전환)
-                
-                with tab1:
-                    st.image(img_modules, caption=f"최종 배치 결과 ({total_c}장)", use_container_width=True)
-                with tab2:
-                    st.image(img_poly, caption="건물 외곽선(빨간선) 및 Minimum Bounding Box(노란선)", use_container_width=True)
-                with tab3:
-                    st.image(img_ridge, caption=f"중심점 및 장축 방위각 ({ridge_az:.1f}°)", use_container_width=True)
-                with tab4:
-                    st.image(base_img, caption="VWorld 18레벨 원본 위성사진", use_container_width=True)
+                st.session_state["opt_tilt"] = opt_tilt
+                st.session_state["opt_azimuth_south"] = opt_azimuth_south
 
         except Exception as e:
-            st.error(f"⚠️ 분석 오류: {e}")                  # 좌표 조회 실패, 건물 못 찾음 등 모든 예외를 여기서 한 번에 처리해 화면에 표시
+                st.error(f"⚠️ 분석 오류: {e}")                  # 좌표 조회 실패, 건물 못 찾음 등 모든 예외를 여기서 한 번에 처리해 화면에 표시
+            
+# ---- 결과 화면은 버튼 클릭 여부와 무관하게, 세션에 저장된 값이 있으면 항상 그림 ----
+if st.session_state.get("analysis_done"):
+    lat, lon = st.session_state["lat"], st.session_state["lon"]
+    polygon = st.session_state["polygon"]
+    ridge_az = st.session_state["ridge_az"]
+    ratio = st.session_state["ratio"]
+    is_gable = st.session_state["is_gable"]
+    detected_type = st.session_state["detected_type"]
+    all_modules = st.session_state["all_modules"]
+    total_c = st.session_state["total_c"]
+    total_kw = st.session_state["total_kw"]
+    total_yield_kwh = st.session_state["total_yield_kwh"]
+
+    st.metric("예상 연간 발전량", f"{total_yield_kwh:,.0f} kWh/년")
+    st.success(f"📍 선택된 주소: **{st.session_state['addr_name']}**")
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("적용된 지붕 형태", detected_type)
+    col2.metric("총 모듈 배치 수량", f"{total_c} 장")
+    col3.metric("예상 총 설비용량", f"{total_kw:.2f} kW")
+    col4.metric("건물 가로/세로 비율", f"{ratio:.2f}")
+
+    st.divider()
+    st.subheader("지붕 및 사면별 분석 결과")
+    if is_gable:
+        st.write(f"- **사면 A:** {st.session_state['c1']}장 ({st.session_state['kw1']:.2f} kW)")
+        st.write(f"- **사면 B:** {st.session_state['c2']}장 ({st.session_state['kw2']:.2f} kW)")
+    else:
+        st.write(f"- **전체 지붕 일괄 배치:** {total_c}장 ({total_kw:.2f} kW)")
+
+    st.divider()
+    st.subheader("배치 결과")
+    base_img = get_satellite_image(lat, lon)
+    if base_img:
+        img_ridge = draw_ridge_overlay(base_img, ridge_az)
+        img_poly = draw_polygon_overlay(base_img, polygon, lat, lon)
+        img_modules = draw_modules_overlay(base_img, all_modules, lat, lon)
+
+        tab1, tab2, tab3, tab4 = st.tabs(["모듈 풀배치 결과", "건물 외곽 테두리", "지붕 장축 방향", "원본 위성사진"])
+        with tab1:
+            st.image(img_modules, caption=f"최종 배치 결과 ({total_c}장)", use_container_width=True)
+        with tab2:
+            st.image(img_poly, caption="건물 외곽선(빨간선) 및 Minimum Bounding Box(노란선)", use_container_width=True)
+        with tab3:
+            st.image(img_ridge, caption=f"중심점 및 장축 방위각 ({ridge_az:.1f}°)", use_container_width=True)
+        with tab4:
+            st.image(base_img, caption="VWorld 18레벨 원본 위성사진", use_container_width=True)
+
+    # ---- 이제 이 버튼은 바깥쪽 if의 영향을 받지 않음 (session_state["analysis_done"] 기준이라 안정적) ----
+    st.divider()
+    if st.button("PV 상세 검색 (고급 분석)"):
+        st.session_state["pv_lat"] = st.session_state["lat"]
+        st.session_state["pv_lon"] = st.session_state["lon"]
+        st.session_state["pv_ridge_az"] = st.session_state["ridge_az"]
+        st.session_state["pv_s1_s"] = st.session_state["s1_s"]
+        st.session_state["pv_s2_s"] = st.session_state["s2_s"]
+        st.switch_page("pages/1_PV_detail.py")
