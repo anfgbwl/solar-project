@@ -474,6 +474,9 @@ if manual_mode:
         st.session_state.setdefault("roof_points", [])
         st.session_state.setdefault("obstacle_pending", [])
         st.session_state.setdefault("obstacle_rects_px", [])
+        st.session_state.setdefault("last_coord_roof", None)
+        st.session_state.setdefault("last_coord_ridge", None)
+        st.session_state.setdefault("last_coord_obstacle", None)
  
         # ---- 지금까지 찍은 점/사각형/용마루선을 반영한 미리보기 이미지 ----
         preview = st.session_state["manual_geo_img"]
@@ -504,13 +507,17 @@ if manual_mode:
         
         if coord is not None:
             new_point = (coord["x"], coord["y"])
+
             if is_roof_mode:
-                if not st.session_state["roof_points"] or st.session_state["roof_points"][-1] != new_point:
+                if st.session_state["last_coord_roof"] != new_point:
+                    st.session_state["last_coord_roof"] = new_point                 # 처리 여부를 리스트가 아니라 이 변수로 판단
                     st.session_state["roof_points"].append(new_point)
                     st.rerun()
+
             elif is_ridge_mode:
-                st.session_state.setdefault("ridge_points_px", [])
-                if not st.session_state["ridge_points_px"] or st.session_state["ridge_points_px"][-1] != new_point:
+                if st.session_state["last_coord_ridge"] != new_point:
+                    st.session_state["last_coord_ridge"] = new_point
+                    st.session_state.setdefault("ridge_points_px", [])
                     st.session_state["ridge_points_px"].append(new_point)
                     if len(st.session_state["ridge_points_px"]) == 2:
                         g_lat, g_lon = st.session_state["manual_geo_lat"], st.session_state["manual_geo_lon"]
@@ -519,8 +526,10 @@ if manual_mode:
                         st.session_state["manual_ridge_line"] = (p1_latlon, p2_latlon)
                         st.session_state["ridge_points_px"] = []
                     st.rerun()
+
             else:
-                if not st.session_state["obstacle_pending"] or st.session_state["obstacle_pending"][-1] != new_point:
+                if st.session_state["last_coord_obstacle"] != new_point:
+                    st.session_state["last_coord_obstacle"] = new_point
                     st.session_state["obstacle_pending"].append(new_point)
                     if len(st.session_state["obstacle_pending"]) == 2:
                         (x0, y0), (x1, y1) = st.session_state["obstacle_pending"]
@@ -544,6 +553,10 @@ if manual_mode:
             st.session_state["roof_points"] = []
             st.session_state["obstacle_pending"] = []
             st.session_state["obstacle_rects_px"] = []
+            st.session_state["ridge_points_px"] = []                        # 진행 중이던 용마루선 클릭도 초기화
+            st.session_state.pop("manual_roof_polygon", None)               # 확정된 지붕 외곽선도 삭제
+            st.session_state.pop("manual_obstacles", None)                  # 확정된 장애물도 삭제
+            st.session_state.pop("manual_ridge_line", None) 
             st.rerun()
  
         if btn_cols[2].button("구획 확정"):
