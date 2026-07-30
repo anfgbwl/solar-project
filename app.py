@@ -432,10 +432,10 @@ st.set_page_config(page_title="PV 모듈 자동배치", layout="wide")          
 # ---- 사이드바 입력 위젯들 ----
 st.sidebar.image("hanbit_logo.svg")                                           # 로고 이미지 (실행 경로에 파일이 없으면 에러날 수 있음 - 상대경로 주의)
 st.sidebar.header("모듈 배치 설정")
-module_w = st.sidebar.number_input("모듈 가로(m)", value=1.0, step=0.1)         # 모듈 가로 길이 입력 (기본 1.0m)
-module_h = st.sidebar.number_input("모듈 세로(m)", value=2.0, step=0.1)         # 모듈 세로 길이 입력 (기본 2.0m)
+module_w = st.sidebar.number_input("모듈 가로(m)", value=1.134, step=0.1)       # 모듈 가로 길이 입력 (기본 1.0m)
+module_h = st.sidebar.number_input("모듈 세로(m)", value=2.465, step=0.1)       # 모듈 세로 길이 입력 (기본 2.0m)
 margin = st.sidebar.number_input("지붕 이격거리(m)", value=0.5, step=0.1)       # 지붕 가장자리에서 얼마나 띄울지 (유지보수/소방 통로용)
-watt = st.sidebar.number_input("모듈 1장당 용량(W)", value=450, step=10)        # 모듈 1장의 정격 출력
+watt = st.sidebar.number_input("모듈 1장당 용량(W)", value=640, step=10)        # 모듈 1장의 정격 출력
 tilt_input = st.sidebar.number_input("지붕 경사각(tilt, °)", value=15.0, step=1.0, 
                                      help="박공지붕은 실측/도면상 경사각, 평지붕은 무시되고 자동 최적화됩니다.")
 # ↑ 박공지붕일 때 발전량 계산에 쓰이는 경사각. 평지붕은 아래 로직에서 opt_tilt로 별도 계산되므로 이 값은 무시됨
