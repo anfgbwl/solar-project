@@ -34,8 +34,8 @@ to_wgs = Transformer.from_crs("EPSG:32652", "EPSG:4326", always_xy=True)        
 # ------------------------------------------------------------
 @st.cache_data(ttl=3600) # 같은 (lat, lon)으로 재호출되면 1시간 동안 캐시된 값을 그대로 반환 (Streamlit 재실행 구조에서 중복 계산 방지)
 def get_annual_clearsky_cached(lat: float, lon: float, year: int = 2025):
-    lat, lon = round(lat, 4), round(lon, 4)  # 좌표를 소수 4자리로 반올림 (미세한 좌표 차이로 캐시가 매번 안 걸리는 것 방지)
     """위경도 기준 연간 청천공 일사량 + 태양위치 (캐싱해서 중복 계산 방지)"""
+    lat, lon = round(lat, 4), round(lon, 4)  # 좌표를 소수 4자리로 반올림 (미세한 좌표 차이로 캐시가 매번 안 걸리는 것 방지)
     site = location.Location(lat, lon, tz="Asia/Seoul", altitude=0)                 # pvlib 지점 객체 생성 (시간대: 한국 표준시)
     times = pd.date_range(f"{year}-01-01", f"{year}-12-31 23:00", freq="1h", tz="Asia/Seoul")
     solpos = site.get_solarposition(times)                                          # 각 시간마다 태양 고도각/방위각 계산
@@ -168,6 +168,14 @@ def get_roof_slope_azimuths(ridge_azimuth_north: float):                        
     s2_n = (ridge_azimuth_north - 90) % 360                                         # 사면 B: 용마루에서 반시계방향으로 90도 (사면 A의 반대편)
     to_s = lambda az: (az - 180 + 180) % 360 - 180                                  # 북쪽 기준 각도를 남쪽 기준(-180~180)으로 변환하는 람다
     return to_s(s1_n), to_s(s2_n)                                                   # 사면A 남쪽기준 방위각, 사면B 남쪽기준 방위각
+
+def find_matching_ridge_line(roof_polygon_wgs84, ridge_lines_latlon):
+    """이 지붕 폴리곤을 실제로 가로지르는 용마루선을 자동으로 찾아서 반환 (없으면 None)"""
+    for p1_latlon, p2_latlon in ridge_lines_latlon:
+        line = LineString([(p1_latlon[1], p1_latlon[0]), (p2_latlon[1], p2_latlon[0])])  # (lon, lat) 순서
+        if roof_polygon_wgs84.intersects(line):
+            return p1_latlon, p2_latlon
+    return None
 
 def check_aspect_ratio(polygon):                                # 건물의 장변/단변 비율을 구해서, 이 값이 낮으면(정사각형에 가까우면) 용마루 판정을 신뢰하기 어렵다는 지표로 사용
     mbr = polygon.minimum_rotated_rectangle
@@ -438,10 +446,10 @@ st.divider()
 st.subheader("지붕 그리기 (선택사항)")
 st.caption("VWorld 자동 인식이 옆 건물과 병합되는 등 잘못됐을 때, 또는 배기구·실외기처럼 "
            "모듈을 깔 수 없는 장애물을 제외하고 싶을 때 사용하세요. "
-           "이미지를 클릭해서 점을 하나씩 찍어주세요.")
- 
+           "이미지를 클릭해서 점을 하나씩 찍어주세요. 지붕은 여러 개 그릴 수 있습니다.")
+
 manual_mode = st.checkbox("자동 인식 대신 직접 그리기 모드 사용")
- 
+
 if manual_mode:
     if st.button("주소 위치 확인"):
         g_lat, g_lon, g_addr = get_location_info(address)
@@ -452,20 +460,26 @@ if manual_mode:
             st.session_state["manual_geo_lon"] = g_lon
             st.session_state["manual_geo_addr"] = g_addr
             st.session_state["manual_geo_img"] = get_satellite_image(g_lat, g_lon)
+            # 새 위치를 불러오면 그리던 것/확정된 것 전부 초기화
             st.session_state["roof_points"] = []
             st.session_state["obstacle_pending"] = []
             st.session_state["obstacle_rects_px"] = []
-            st.session_state.pop("manual_roof_polygon", None)
+            st.session_state["ridge_points_px"] = []
+            st.session_state["manual_roofs"] = []
+            st.session_state["manual_ridge_lines"] = []
             st.session_state.pop("manual_obstacles", None)
- 
+            st.session_state["last_coord_roof"] = None
+            st.session_state["last_coord_ridge"] = None
+            st.session_state["last_coord_obstacle"] = None
+
     if st.session_state.get("manual_geo_img") is not None:
         st.success(f"위치 확인됨: {st.session_state['manual_geo_addr']}")
- 
+
         draw_target = st.radio(
             "그릴 대상",
             ["지붕 외곽선 (클릭으로 꼭짓점을 순서대로 찍기)",
              "장애물 (클릭 2번 = 대각선 두 꼭짓점, 여러 개 가능)",
-             "용마루선 (클릭 2번 = 시작점→끝점, 지붕을 완전히 가로지르게)"],
+             "용마루선 (클릭 2번 = 시작점→끝점, 지붕을 완전히 가로지르게, 여러 개 가능)"],
             horizontal=True,
         )
         is_roof_mode = "외곽선" in draw_target
@@ -474,56 +488,59 @@ if manual_mode:
         st.session_state.setdefault("roof_points", [])
         st.session_state.setdefault("obstacle_pending", [])
         st.session_state.setdefault("obstacle_rects_px", [])
+        st.session_state.setdefault("ridge_points_px", [])
+        st.session_state.setdefault("manual_roofs", [])
+        st.session_state.setdefault("manual_ridge_lines", [])      # (NEW) 인덱스 매칭 없이 그냥 선 목록
         st.session_state.setdefault("last_coord_roof", None)
         st.session_state.setdefault("last_coord_ridge", None)
         st.session_state.setdefault("last_coord_obstacle", None)
- 
-        # ---- 지금까지 찍은 점/사각형/용마루선을 반영한 미리보기 이미지 ----
+
+        g_lat = st.session_state["manual_geo_lat"]
+        g_lon = st.session_state["manual_geo_lon"]
+
+        # ---- 미리보기 이미지 조합: 확정된 것들(배경) -> 그리는 중인 것(위) ----
         preview = st.session_state["manual_geo_img"]
 
-        # 확정된 지붕 외곽선은 어느 모드에서든 배경으로 계속 보이게 (참고용)
-        if st.session_state["roof_points"] and not is_roof_mode:
-            preview = draw_points_preview(preview, st.session_state["roof_points"], closed=True, color="red")
+        for roof_poly in st.session_state["manual_roofs"]:
+            pts = [latlon_to_pixel(lat, lon, g_lat, g_lon, 18, 500, 500) for lon, lat in roof_poly.exterior.coords]
+            preview = draw_points_preview(preview, pts, closed=True, color="red")
 
-        if is_roof_mode:
-            preview = draw_points_preview(preview, st.session_state["roof_points"], closed=False, color="red")
-        elif is_ridge_mode:
-            preview = draw_points_preview(preview, st.session_state.get("ridge_points_px", []), closed=False, color="lime")
-        else:  # 장애물 모드
-            for (x0, y0, x1, y1) in st.session_state["obstacle_rects_px"]:
-                preview = draw_points_preview(preview, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], closed=True, color="gray")
-            preview = draw_points_preview(preview, st.session_state["obstacle_pending"], closed=False, color="orange")
-
-        # 이미 확정된 용마루선은 어느 모드에서든 계속 표시 (여기, coord 호출 전에!)
-        if "manual_ridge_line" in st.session_state:
-            g_lat, g_lon = st.session_state["manual_geo_lat"], st.session_state["manual_geo_lon"]
-            p1_latlon, p2_latlon = st.session_state["manual_ridge_line"]
+        for p1_latlon, p2_latlon in st.session_state["manual_ridge_lines"]:
             px1 = latlon_to_pixel(p1_latlon[0], p1_latlon[1], g_lat, g_lon, 18, 500, 500)
             px2 = latlon_to_pixel(p2_latlon[0], p2_latlon[1], g_lat, g_lon, 18, 500, 500)
             preview = draw_points_preview(preview, [px1, px2], closed=False, color="lime")
 
+        if is_roof_mode:
+            preview = draw_points_preview(preview, st.session_state["roof_points"], closed=False, color="red")
+        elif is_ridge_mode:
+            preview = draw_points_preview(preview, st.session_state["ridge_points_px"], closed=False, color="lime")
+        else:
+            for (x0, y0, x1, y1) in st.session_state["obstacle_rects_px"]:
+                preview = draw_points_preview(preview, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], closed=True, color="gray")
+            preview = draw_points_preview(preview, st.session_state["obstacle_pending"], closed=False, color="orange")
+
         mode_key = "roof" if is_roof_mode else ("ridge" if is_ridge_mode else "obstacle")
         coord = streamlit_image_coordinates(preview, key=f"coord_{mode_key}")
-        
+
+        # ---- 클릭 처리 ----
         if coord is not None:
             new_point = (coord["x"], coord["y"])
 
             if is_roof_mode:
                 if st.session_state["last_coord_roof"] != new_point:
-                    st.session_state["last_coord_roof"] = new_point                 # 처리 여부를 리스트가 아니라 이 변수로 판단
+                    st.session_state["last_coord_roof"] = new_point
                     st.session_state["roof_points"].append(new_point)
                     st.rerun()
 
             elif is_ridge_mode:
                 if st.session_state["last_coord_ridge"] != new_point:
                     st.session_state["last_coord_ridge"] = new_point
-                    st.session_state.setdefault("ridge_points_px", [])
                     st.session_state["ridge_points_px"].append(new_point)
                     if len(st.session_state["ridge_points_px"]) == 2:
-                        g_lat, g_lon = st.session_state["manual_geo_lat"], st.session_state["manual_geo_lon"]
                         p1_latlon = pixel_to_latlon(*st.session_state["ridge_points_px"][0], g_lat, g_lon, 18, 500, 500)
                         p2_latlon = pixel_to_latlon(*st.session_state["ridge_points_px"][1], g_lat, g_lon, 18, 500, 500)
-                        st.session_state["manual_ridge_line"] = (p1_latlon, p2_latlon)
+                        # 선택박스 없이 바로 리스트에 추가 -> 어느 지붕 것인지는 분석 시점에 교차 판정으로 자동 매칭
+                        st.session_state["manual_ridge_lines"].append((p1_latlon, p2_latlon))
                         st.session_state["ridge_points_px"] = []
                     st.rerun()
 
@@ -539,36 +556,46 @@ if manual_mode:
                         st.session_state["obstacle_pending"] = []
                     st.rerun()
 
+        # ---- 버튼 3개 ----
         btn_cols = st.columns(3)
-        if btn_cols[0].button("마지막 점 취소"):
+
+        if btn_cols[0].button("마지막 점/선 취소"):
             if is_roof_mode and st.session_state["roof_points"]:
                 st.session_state["roof_points"].pop()
-            elif not is_roof_mode and st.session_state["obstacle_pending"]:
-                st.session_state["obstacle_pending"].pop()
-            elif not is_roof_mode and st.session_state["obstacle_rects_px"]:
-                st.session_state["obstacle_rects_px"].pop()
+            elif is_ridge_mode:
+                if st.session_state["ridge_points_px"]:
+                    st.session_state["ridge_points_px"].pop()          # 그리는 중인 첫 점 취소
+                elif st.session_state["manual_ridge_lines"]:
+                    st.session_state["manual_ridge_lines"].pop()       # 마지막으로 완성된 선 취소
+            elif not is_roof_mode and not is_ridge_mode:
+                if st.session_state["obstacle_pending"]:
+                    st.session_state["obstacle_pending"].pop()
+                elif st.session_state["obstacle_rects_px"]:
+                    st.session_state["obstacle_rects_px"].pop()
             st.rerun()
 
         if btn_cols[1].button("전체 초기화"):
             st.session_state["roof_points"] = []
             st.session_state["obstacle_pending"] = []
             st.session_state["obstacle_rects_px"] = []
-            st.session_state["ridge_points_px"] = []                        # 진행 중이던 용마루선 클릭도 초기화
-            st.session_state.pop("manual_roof_polygon", None)               # 확정된 지붕 외곽선도 삭제
-            st.session_state.pop("manual_obstacles", None)                  # 확정된 장애물도 삭제
-            st.session_state.pop("manual_ridge_line", None) 
+            st.session_state["ridge_points_px"] = []
+            st.session_state["manual_roofs"] = []
+            st.session_state["manual_ridge_lines"] = []
+            st.session_state.pop("manual_obstacles", None)
             st.rerun()
- 
+
         if btn_cols[2].button("구획 확정"):
-            g_lat, g_lon = st.session_state["manual_geo_lat"], st.session_state["manual_geo_lon"]
             if is_roof_mode:
                 if len(st.session_state["roof_points"]) >= 3:
-                    st.session_state["manual_roof_polygon"] = polygon_points_to_shapely(
-                        st.session_state["roof_points"], g_lat, g_lon
-                    )
-                    st.success(f"지붕 외곽선 저장됨 (꼭짓점 {len(st.session_state['roof_points'])}개)")
+                    new_roof = polygon_points_to_shapely(st.session_state["roof_points"], g_lat, g_lon)
+                    st.session_state["manual_roofs"].append(new_roof)
+                    st.session_state["roof_points"] = []
+                    st.session_state["last_coord_roof"] = None
+                    st.success(f"{len(st.session_state['manual_roofs'])}번째 지붕 저장됨")
                 else:
                     st.warning("점을 3개 이상 찍어야 다각형이 됩니다.")
+            elif is_ridge_mode:
+                st.info("용마루선은 클릭 2번으로 자동 저장됩니다 — 이 버튼은 누르지 않으셔도 됩니다.")
             else:
                 if st.session_state["obstacle_rects_px"]:
                     st.session_state["manual_obstacles"] = [
@@ -578,114 +605,153 @@ if manual_mode:
                 else:
                     st.warning("장애물 사각형이 아직 없습니다.")
 
-        status_cols = st.columns(2)
-        if "manual_roof_polygon" in st.session_state:
-            area_m2 = polygon_to_utm(st.session_state["manual_roof_polygon"]).area
-            status_cols[0].info(f"지붕 외곽선 설정됨 (면적 약 {area_m2:.0f} m²)")
+        # ---- 상태 표시 (NEW: manual_roofs 리스트 기준으로 수정) ----
+        status_cols = st.columns(3)
+        n_roofs = len(st.session_state["manual_roofs"])
+        if n_roofs:
+            status_cols[0].info(f"지붕 {n_roofs}개 설정됨")
         else:
             status_cols[0].warning("지붕 외곽선 아직 안 그려짐")
 
+        n_ridges = len(st.session_state["manual_ridge_lines"])
+        if n_ridges:
+            status_cols[1].info(f"용마루선 {n_ridges}개 설정됨")
+        else:
+            status_cols[1].caption("용마루선 없음")
+
         n_obstacles = len(st.session_state.get("manual_obstacles", []))
         if n_obstacles:
-            status_cols[1].info(f"장애물 {n_obstacles}개 설정됨")
+            status_cols[2].info(f"장애물 {n_obstacles}개 설정됨")
         else:
-            status_cols[1].caption("장애물 없음")
+            status_cols[2].caption("장애물 없음")
 
 st.divider()
 
 # ---- 버튼을 누르면 아래 블록 전체가 실행됨 ----
 if st.button("분석 및 모듈 배치 실행"):
-    with st.spinner("주소 및 건물 데이터 분석 중..."):                              # 처리 중 로딩 스피너 표시
+    with st.spinner("주소 및 건물 데이터 분석 중..."):
         try:
-            if manual_mode and "manual_roof_polygon" in st.session_state:
-                # ---- 수동으로 그린 지붕 외곽선 사용 ----
+            # 1. 수동 그리기 모드 사용 여부 확인
+            manual_roofs = st.session_state.get("manual_roofs", [])
+            if manual_mode and manual_roofs:
                 lat = st.session_state["manual_geo_lat"]
                 lon = st.session_state["manual_geo_lon"]
                 addr_name = st.session_state["manual_geo_addr"]
- 
-                polygon = st.session_state["manual_roof_polygon"]
+
+                # 장애물 통합
                 obstacles = st.session_state.get("manual_obstacles", [])
-                if obstacles:
-                    polygon = polygon.difference(unary_union(obstacles))   # 장애물 영역을 지붕에서 파냄
-                    if isinstance(polygon, MultiPolygon):                   # 장애물 때문에 지붕이 쪼개졌으면
-                        polygon = max(polygon.geoms, key=lambda p: p.area)  # 제일 큰 조각만 사용
-                    if polygon.is_empty:
-                        raise ValueError("장애물을 제외하고 나니 배치 가능한 지붕 영역이 없습니다.")
- 
-                props = {"buld_nm": "(수동 지정 구역)", "gro_flo_co": "-"}
+                union_obs = unary_union(obstacles) if obstacles else None
+
+                # 여러 지붕에 사용할 리스트 및 용마루선
+                roof_polygons = []
+                for r_poly in manual_roofs:
+                    if union_obs and r_poly.intersects(union_obs):
+                        diff_poly = r_poly.difference(union_obs)
+                        if isinstance(diff_poly, MultiPolygon):
+                            roof_polygons.extend(list(diff_poly.geoms))
+                        elif not diff_poly.is_empty:
+                            roof_polygons.append(diff_poly)
+                    else:
+                        roof_polygons.append(r_poly)
+
+                manual_ridge_lines = st.session_state.get("manual_ridge_lines", [])
 
             else:
-                # ---- 기존 자동 인식 경로 (VWorld) ----
+                # 자동 인식 (VWorld) - 지붕 1개를 리스트로 감쌈
                 lat, lon, addr_name = get_location_info(address)
-                polygon, props = get_building_polygon(lat, lon)                 # 좌표 -> 건물 폴리곤 조회
+                polygon, props = get_building_polygon(lat, lon)
+                roof_polygons = [polygon]
+                manual_ridge_lines = []
 
-            ridge_az = get_ridge_azimuth(polygon)                           # 용마루 방향(북 기준) 계산
-            ratio = check_aspect_ratio(polygon)                             # 장변/단변 비율 (자동판정 및 신뢰도 표시용)
-            s1_s, s2_s = get_roof_slope_azimuths(ridge_az)                  # 사면 A/B 방위각 (남쪽 기준) - 위 slope1,slope2와 동일한 계산 중복
-            s1_n, s2_n = (s1_s + 180) % 360, (s2_s + 180) % 360             # 모듈 배치 함수에 넘길 북쪽 기준 방위각
+            # 2. 지붕 형태 판정
+            if "박공지붕" in roof_option:
+                is_gable = True
+            elif "일반 옥상형" in roof_option:
+                is_gable = False
+            else: # 자동 판정
+                avg_ratio = np.mean([check_aspect_ratio(p) for p in roof_polygons])
+                is_gable = True if avg_ratio >= 1.2 else False
 
-            # ---- 지붕 형태 최종 판정 ----
-            if "박공지붕" in roof_option or (roof_option.startswith("자동") and ratio >= 1.2):      
-                is_gable = True                                                 # 박공지붕을 골랐거나, 자동판정에서 비율이 1.2 이상이면 박공지붕으로 처리
-            else:
-                is_gable = False                                                # 평지붕 선택 또는 자동판정에서 비율이 낮으면(정사각형에 가까우면) 평지붕으로 처리
-
-            if is_gable:
-                if manual_mode and "manual_ridge_line" in st.session_state:
-                    # ---- 수동으로 그은 용마루선 사용 (자동 추정보다 우선) ----
-                    p1_latlon, p2_latlon = st.session_state["manual_ridge_line"]
-                    p1, p2, ridge_az = split_polygon_by_manual_line(polygon, p1_latlon, p2_latlon)
-                    s1_s, s2_s = get_roof_slope_azimuths(ridge_az)   # 수동 용마루 각도로 사면 방위각 재계산
-                    s1_n, s2_n = (s1_s + 180) % 360, (s2_s + 180) % 360
-                else:
-                    p1, p2 = split_polygon_by_ridge(polygon, ridge_az)   # 기존 자동 추정 방식
-
-                m1, c1, kw1 = generate_module_layout(p1, s1_n, module_w, module_h, margin, watt)
-                m2, c2, kw2 = generate_module_layout(p2, s2_n, module_w, module_h, margin, watt)
-
-                # 각 사면의 실제 방위각으로 예상 발전량(kWh/년) 계산 - tilt는 사용자가 입력한 실측값 사용
-                yield1 = estimate_annual_yield_kwh_per_kw(lat, lon, tilt_input, s1_s) * kw1
-                yield2 = estimate_annual_yield_kwh_per_kw(lat, lon, tilt_input, s2_s) * kw2
-
-                all_modules = m1 + m2                                           # 두 사면의 모듈을 합쳐서 지도에 한 번에 표시
-                total_c, total_kw = c1 + c2, kw1 + kw2                          # 총 모듈 수, 총 설비용량
-                total_yield_kwh = yield1 + yield2                               # 총 연간 예상 발전량
-                detected_type = "박공지붕 (용마루 2사면)"
-
-            else:
-                # ---- 평지붕 경로: 건물 방향과 무관하게 pvlib으로 최적 방향/각도를 탐색 ----
+            # 평지붕일 때 최적 각도 산출
+            if not is_gable:
                 opt_tilt, opt_azimuth_south, yield_per_kw = find_optimal_flat_orientation_fast(lat, lon)
                 opt_azimuth_north = (opt_azimuth_south + 180) % 360
 
-                all_modules, total_c, total_kw = generate_module_layout(polygon, opt_azimuth_north, module_w, module_h, margin, watt)
-                total_yield_kwh = yield_per_kw * total_kw                       # kWh/kWp x 총 kWp = 총 연간 kWh
-                detected_type = "일반 옥상형 / 평지붕 (전체 풀배치)"
+            # 3. N개 지붕 순회하며 모듈 배치 수행
+            all_modules = []
+            total_c = 0
+            total_kw = 0.0
+            total_yield_kwh = 0.0
+            c1_sum, kw1_sum, c2_sum, kw2_sum = 0, 0.0, 0, 0.0
+            s1_s_last, s2_s_last = 0, 0
+            main_ridge_az = 0
 
-                st.info(f"평지붕 최적 방위각(남 기준): {opt_azimuth_south:.0f}°, 최적 경사각: {opt_tilt}°로 자동 설정됨")
+            for idx, poly in enumerate(roof_polygons):
+                # 용마루선 교차 매칭 확인
+                matched_ridge = find_matching_ridge_line(poly, manual_ridge_lines)
 
-            # ---- 계산 결과를 하나의 dict로 묶어서 한 번에 저장 ----
+                if is_gable:
+                    if matched_ridge:
+                        p1_ll, p2_ll = matched_ridge
+                        p1, p2, ridge_az = split_polygon_by_manual_line(poly, p1_ll, p2_ll)
+                    else:
+                        ridge_az = get_ridge_azimuth(poly)
+                        p1, p2 = split_polygon_by_ridge(poly, ridge_az)
+
+                    s1_s, s2_s = get_roof_slope_azimuths(ridge_az)
+                    s1_n, s2_n = (s1_s + 180) % 360, (s2_s + 180) % 360
+
+                    m1, c1, kw1 = generate_module_layout(p1, s1_n, module_w, module_h, margin, watt)
+                    m2, c2, kw2 = generate_module_layout(p2, s2_n, module_w, module_h, margin, watt)
+
+                    yield1 = estimate_annual_yield_kwh_per_kw(lat, lon, tilt_input, s1_s) * kw1
+                    yield2 = estimate_annual_yield_kwh_per_kw(lat, lon, tilt_input, s2_s) * kw2
+
+                    all_modules.extend(m1 + m2)
+                    total_c += (c1 + c2)
+                    total_kw += (kw1 + kw2)
+                    total_yield_kwh += (yield1 + yield2)
+
+                    c1_sum += c1; kw1_sum += kw1
+                    c2_sum += c2; kw2_sum += kw2
+                    s1_s_last, s2_s_last = s1_s, s2_s
+                    main_ridge_az = ridge_az
+                else:
+                    m, c, kw = generate_module_layout(poly, opt_azimuth_north, module_w, module_h, margin, watt)
+                    all_modules.extend(m)
+                    total_c += c
+                    total_kw += kw
+                    total_yield_kwh += (yield_per_kw * kw)
+                    main_ridge_az = get_ridge_azimuth(poly)
+
+            # 4. 결과 집계 및 세션 저장
+            ratio = check_aspect_ratio(roof_polygons[0])
+            detected_type = f"박공지붕 ({len(roof_polygons)}개 구획)" if is_gable else f"일반 옥상형 ({len(roof_polygons)}개 구획)"
+
             results = {
                 "addr_name": addr_name,
                 "lat": lat, "lon": lon,
-                "polygon": polygon,
-                "ridge_az": ridge_az,
+                "polygon": roof_polygons[0], # 대표 폴리곤 (시각화 센터용)
+                "all_polygons": roof_polygons,
+                "ridge_az": main_ridge_az,
                 "ratio": ratio,
                 "is_gable": is_gable,
                 "detected_type": detected_type,
                 "all_modules": all_modules,
                 "total_c": total_c, "total_kw": total_kw,
                 "total_yield_kwh": total_yield_kwh,
-                "s1_s": s1_s, "s2_s": s2_s,
+                "s1_s": s1_s_last, "s2_s": s2_s_last,
             }
             if is_gable:
-                results.update({"c1": c1, "kw1": kw1, "c2": c2, "kw2": kw2})
+                results.update({"c1": c1_sum, "kw1": kw1_sum, "c2": c2_sum, "kw2": kw2_sum})
             else:
                 results.update({"opt_tilt": opt_tilt, "opt_azimuth_south": opt_azimuth_south})
 
             st.session_state["results"] = results
+            st.success(f"총 {len(roof_polygons)}개 지붕에 대해 배치가 완료되었습니다!")
 
         except Exception as e:
-                st.error(f"⚠️ 분석 오류: {e}")                  # 좌표 조회 실패, 건물 못 찾음 등 모든 예외를 여기서 한 번에 처리해 화면에 표시
+            st.error(f"⚠️ 분석 오류: {e}")
             
 # ---- 결과 화면은 버튼 클릭 여부와 무관하게, 세션에 저장된 값이 있으면 항상 그림 ----
 if "results" in st.session_state:
