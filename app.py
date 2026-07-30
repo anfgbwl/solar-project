@@ -276,6 +276,45 @@ def split_polygon_by_ridge(polygon_wgs84: Polygon, ridge_azimuth_north: float): 
     p1, p2 = (pieces[0], pieces[1]) if np.dot(vec_a, slope1_dir) > 0 else (pieces[1], pieces[0])
     return polygon_to_wgs84(p1), polygon_to_wgs84(p2)                                   # 다시 위경도로 변환해서 반환 (이후 다른 함수들과 좌표계 통일)
 
+# 헬퍼 함수 추가: 직접 지붕을 그릴 때 용마루도 직접 지정
+def split_polygon_by_manual_line(polygon_wgs84, p1_latlon, p2_latlon):
+    """
+    사용자가 클릭 2번으로 찍은 두 점을 잇는 선을 용마루로 간주해서 폴리곤을 분할.
+    자동 추정(MBR 장축)과 달리, 실제 그린 선의 위치와 각도를 그대로 반영함.
+    """
+    poly_m = polygon_to_utm(polygon_wgs84)
+
+    lat1, lon1 = p1_latlon
+    lat2, lon2 = p2_latlon
+    p1 = to_utm.transform(lon1, lat1)
+    p2 = to_utm.transform(lon2, lat2)
+
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    length = (dx ** 2 + dy ** 2) ** 0.5
+    if length == 0:
+        raise ValueError("용마루선의 두 점이 같은 위치입니다. 다시 그어주세요.")
+    ux, uy = dx / length, dy / length
+
+    diag = ((poly_m.bounds[2] - poly_m.bounds[0]) ** 2 + (poly_m.bounds[3] - poly_m.bounds[1]) ** 2) ** 0.5
+    ext = diag * 2
+    mx, my = (p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2
+    ridge_line = LineString([(mx - ux * ext, my - uy * ext), (mx + ux * ext, my + uy * ext)])
+
+    pieces = list(split(poly_m, ridge_line).geoms)
+    if len(pieces) != 2:
+        raise ValueError(f"용마루선 오류: (조각 수: {len(pieces)}개). "
+                          f"선이 지붕을 완전히 가로지르도록 다시 그어주세요.")
+
+    ridge_az_full = (np.degrees(np.arctan2(ux, uy)) + 360) % 360                                                        # 0~360도 방향
+    slope1_north = (ridge_az_full + 90) % 360
+    rad1 = np.radians(slope1_north)
+    slope1_dir = np.array([np.sin(rad1), np.cos(rad1)])
+    centroid = poly_m.centroid
+    vec_a = np.array([pieces[0].centroid.x - centroid.x, pieces[0].centroid.y - centroid.y])
+    p1_piece, p2_piece = (pieces[0], pieces[1]) if np.dot(vec_a, slope1_dir) > 0 else (pieces[1], pieces[0])
+
+    return polygon_to_wgs84(p1_piece), polygon_to_wgs84(p2_piece), ridge_az_full % 180
+
 # 폴리곤 안에 지정 방위각 방향으로 모듈을 격자로 채워 넣는 핵심 함수
 def generate_module_layout(polygon_wgs84, surface_azimuth_north, module_w, module_h, margin, watt):
     poly_m = polygon_to_utm(polygon_wgs84)                  # 미터 좌표계로 변환
@@ -425,31 +464,60 @@ if manual_mode:
         draw_target = st.radio(
             "그릴 대상",
             ["지붕 외곽선 (클릭으로 꼭짓점을 순서대로 찍기)",
-             "장애물 (클릭 2번 = 대각선 두 꼭짓점, 여러 개 가능)"],
+             "장애물 (클릭 2번 = 대각선 두 꼭짓점, 여러 개 가능)",
+             "용마루선 (클릭 2번 = 시작점→끝점, 지붕을 완전히 가로지르게)"],
             horizontal=True,
         )
         is_roof_mode = "외곽선" in draw_target
+        is_ridge_mode = "용마루선" in draw_target
 
         st.session_state.setdefault("roof_points", [])
         st.session_state.setdefault("obstacle_pending", [])
         st.session_state.setdefault("obstacle_rects_px", [])
  
-        # ---- 지금까지 찍은 점/사각형을 반영한 미리보기 이미지 ----
+        # ---- 지금까지 찍은 점/사각형/용마루선을 반영한 미리보기 이미지 ----
         preview = st.session_state["manual_geo_img"]
+
+        # 확정된 지붕 외곽선은 어느 모드에서든 배경으로 계속 보이게 (참고용)
+        if st.session_state["roof_points"] and not is_roof_mode:
+            preview = draw_points_preview(preview, st.session_state["roof_points"], closed=True, color="red")
+
         if is_roof_mode:
             preview = draw_points_preview(preview, st.session_state["roof_points"], closed=False, color="red")
-        else:
+        elif is_ridge_mode:
+            preview = draw_points_preview(preview, st.session_state.get("ridge_points_px", []), closed=False, color="lime")
+        else:  # 장애물 모드
             for (x0, y0, x1, y1) in st.session_state["obstacle_rects_px"]:
                 preview = draw_points_preview(preview, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], closed=True, color="gray")
             preview = draw_points_preview(preview, st.session_state["obstacle_pending"], closed=False, color="orange")
 
-        coord = streamlit_image_coordinates(preview, key=f"coord_{'roof' if is_roof_mode else 'obstacle'}")
+        # 이미 확정된 용마루선은 어느 모드에서든 계속 표시 (여기, coord 호출 전에!)
+        if "manual_ridge_line" in st.session_state:
+            g_lat, g_lon = st.session_state["manual_geo_lat"], st.session_state["manual_geo_lon"]
+            p1_latlon, p2_latlon = st.session_state["manual_ridge_line"]
+            px1 = latlon_to_pixel(p1_latlon[0], p1_latlon[1], g_lat, g_lon, 18, 500, 500)
+            px2 = latlon_to_pixel(p2_latlon[0], p2_latlon[1], g_lat, g_lon, 18, 500, 500)
+            preview = draw_points_preview(preview, [px1, px2], closed=False, color="lime")
 
+        mode_key = "roof" if is_roof_mode else ("ridge" if is_ridge_mode else "obstacle")
+        coord = streamlit_image_coordinates(preview, key=f"coord_{mode_key}")
+        
         if coord is not None:
             new_point = (coord["x"], coord["y"])
             if is_roof_mode:
                 if not st.session_state["roof_points"] or st.session_state["roof_points"][-1] != new_point:
                     st.session_state["roof_points"].append(new_point)
+                    st.rerun()
+            elif is_ridge_mode:
+                st.session_state.setdefault("ridge_points_px", [])
+                if not st.session_state["ridge_points_px"] or st.session_state["ridge_points_px"][-1] != new_point:
+                    st.session_state["ridge_points_px"].append(new_point)
+                    if len(st.session_state["ridge_points_px"]) == 2:
+                        g_lat, g_lon = st.session_state["manual_geo_lat"], st.session_state["manual_geo_lon"]
+                        p1_latlon = pixel_to_latlon(*st.session_state["ridge_points_px"][0], g_lat, g_lon, 18, 500, 500)
+                        p2_latlon = pixel_to_latlon(*st.session_state["ridge_points_px"][1], g_lat, g_lon, 18, 500, 500)
+                        st.session_state["manual_ridge_line"] = (p1_latlon, p2_latlon)
+                        st.session_state["ridge_points_px"] = []
                     st.rerun()
             else:
                 if not st.session_state["obstacle_pending"] or st.session_state["obstacle_pending"][-1] != new_point:
@@ -550,8 +618,15 @@ if st.button("분석 및 모듈 배치 실행"):
                 is_gable = False                                                # 평지붕 선택 또는 자동판정에서 비율이 낮으면(정사각형에 가까우면) 평지붕으로 처리
 
             if is_gable:
-                # ---- 박공지붕 경로: 폴리곤을 둘로 쪼개서 각 사면에 따로 모듈 배치 ----
-                p1, p2 = split_polygon_by_ridge(polygon, ridge_az)
+                if manual_mode and "manual_ridge_line" in st.session_state:
+                    # ---- 수동으로 그은 용마루선 사용 (자동 추정보다 우선) ----
+                    p1_latlon, p2_latlon = st.session_state["manual_ridge_line"]
+                    p1, p2, ridge_az = split_polygon_by_manual_line(polygon, p1_latlon, p2_latlon)
+                    s1_s, s2_s = get_roof_slope_azimuths(ridge_az)   # 수동 용마루 각도로 사면 방위각 재계산
+                    s1_n, s2_n = (s1_s + 180) % 360, (s2_s + 180) % 360
+                else:
+                    p1, p2 = split_polygon_by_ridge(polygon, ridge_az)   # 기존 자동 추정 방식
+
                 m1, c1, kw1 = generate_module_layout(p1, s1_n, module_w, module_h, margin, watt)
                 m2, c2, kw2 = generate_module_layout(p2, s2_n, module_w, module_h, margin, watt)
 
