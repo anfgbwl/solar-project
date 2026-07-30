@@ -10,6 +10,8 @@ import pandas as pd                             # 시간대별 데이터 관리 
 
 from pyproj import Transformer                                                      # 위경도-UTM 좌표계 변환기
 from shapely.geometry import shape, Polygon, MultiPolygon, box, LineString          # 도형(폴리곤/사각형/선분)
+from shapely.geometry import box
+import shapely.affinity as affinity
 from shapely.affinity import rotate as shapely_rotate                               # 폴리곤 회전
 from shapely.ops import transform as shapely_transform                              # 폴리곤 좌표계 변경
 from shapely.ops import split                                                       # 폴리곤 자르는 용도(용마루선)
@@ -323,36 +325,83 @@ def split_polygon_by_manual_line(polygon_wgs84, p1_latlon, p2_latlon):
 
     return polygon_to_wgs84(p1_piece), polygon_to_wgs84(p2_piece), ridge_az_full % 180
 
-# 폴리곤 안에 지정 방위각 방향으로 모듈을 격자로 채워 넣는 핵심 함수
-def generate_module_layout(polygon_wgs84, surface_azimuth_north, module_w, module_h, margin, watt):
-    poly_m = polygon_to_utm(polygon_wgs84)                  # 미터 좌표계로 변환
-    poly_m_inset = poly_m.buffer(-margin)                   # 가장자리 이격거리만큼 폴리곤을 안쪽으로 축소
-    if poly_m_inset.is_empty:                               # 이격거리가 건물 크기보다 크면 배치 공간이 아예 없어짐
+def get_polygon_edge_angle(poly_m):
+    """
+    폴리곤의 최소 외접 사각형(MBR)의 가장 긴 변이 기울어진 각도를 계산 (도 단위)
+    """
+    mbr = poly_m.minimum_rotated_rectangle
+    coords = list(mbr.exterior.coords)
+    
+    # 변의 길이와 각도 찾기
+    max_len = 0
+    best_angle = 0
+    for i in range(len(coords) - 1):
+        x1, y1 = coords[i]
+        x2, y2 = coords[i+1]
+        dx, dy = x2 - x1, y2 - y1
+        length = math.hypot(dx, dy)
+        if length > max_len:
+            max_len = length
+            # 수평선 대비 기울어진 각도 (degree)
+            best_angle = math.degrees(math.atan2(dy, dx))
+            
+    return best_angle
+
+# 폴리곤 안에 지정 방위각 방향으로 모듈을 격자로 채워 넣는 핵심 함수******************************
+def generate_module_layout(polygon_wgs84, alignment_azimuth, module_w, module_h, margin, watt):
+    """
+    지붕의 실제 기울기 각도(MBR)를 측정하여 완벽히 수평으로 보정한 후 
+    격자 배치 및 역회전을 수행합니다.
+    """
+    if polygon_wgs84 is None or polygon_wgs84.is_empty or polygon_wgs84.area == 0:
         return [], 0, 0.0
 
-    centroid = poly_m_inset.centroid
-    poly_rot = shapely_rotate(poly_m_inset, -surface_azimuth_north, origin=centroid, use_radians=False)
-    # ↑ 배치 방향만큼 폴리곤을 반대로 회전시켜서, 회전된 좌표계 안에서는 모듈을 그냥 수평/수직 격자로 채우면 되게 만듦
+    # 1. WGS84 -> UTM 미터 단위 변환
+    poly_m = polygon_to_utm(polygon_wgs84)
     
-    minx, miny, maxx, maxy = poly_rot.bounds                # 회전된 폴리곤의 경계 상자
-    step_x, step_y = module_w + 0.02, module_h + 0.02       # 모듈 크기 + 2cm 간격을 한 스텝으로 (하드코딩된 값, 사이드바 입력과 무관)
-    modules_rot = []
+    # 여백 차감
+    buffered_poly = poly_m.buffer(-margin)
+    if buffered_poly.is_empty:
+        return [], 0, 0.0
+
+    # 2. 지붕 외곽선 자체의 기울기 각도 자동 추출!
+    roof_angle = get_polygon_edge_angle(buffered_poly)
     
+    cx, cy = buffered_poly.centroid.x, buffered_poly.centroid.y
+    origin_pt = (cx, cy)
+
+    # 3. 지붕을 완전히 평평한 상태(0도)로 회전
+    rotated_poly = affinity.rotate(buffered_poly, -roof_angle, origin=origin_pt)
+    
+    # 4. 바운딩 박스 기준 수평 격자 배치
+    minx, miny, maxx, maxy = rotated_poly.bounds
+    modules_m = []
+    
+    step_x = module_w + 0.02
+    step_y = module_h + 0.02
+
     y = miny
-    while y + module_h <= maxy:                             # 세로 방향으로 한 줄씩 내려가며
+    while y + module_h <= maxy:
         x = minx
-        while x + module_w <= maxx:                         # 가로 방향으로 한 칸씩 이동하며
-            cell = box(x, y, x + module_w, y + module_h)    # 모듈 하나 크기의 사각형 생성
-            if poly_rot.contains(cell):                     # 이 사각형이 지붕 폴리곤 안에 완전히 들어가면
-                modules_rot.append(cell)                    # 배치 목록에 추가
+        while x + module_w <= maxx:
+            mod_box = box(x, y, x + module_w, y + module_h)
+            
+            # 수평 지붕 안에 들어오는지 확인
+            if rotated_poly.contains(mod_box):
+                # 5. 채워진 모듈을 지붕 본래 각도로 되돌리기(역회전)
+                original_mod_box = affinity.rotate(mod_box, roof_angle, origin=origin_pt)
+                modules_m.append(original_mod_box)
+                
             x += step_x
         y += step_y
 
-    modules_wgs84 = [
-        polygon_to_wgs84(shapely_rotate(c, surface_azimuth_north, origin=centroid, use_radians=False))
-        for c in modules_rot
-    ]                                                       # 계산이 끝난 모듈들을 다시 원래 방향으로 회전시키고, 위경도 좌표계로 되돌림 (지도에 표시하기 위함)
-    return modules_wgs84, len(modules_rot), len(modules_rot) * watt / 1000.0        # 모듈 폴리곤 목록, 개수, 총 kW
+    # 6. 위경도 좌표 재변환
+    modules_wgs84 = [polygon_to_wgs84(m) for m in modules_m]
+    
+    count = len(modules_wgs84)
+    total_kw = round((count * watt) / 1000.0, 2)
+
+    return modules_wgs84, count, total_kw
 
 
 # ------------------------------------------------------------
@@ -432,10 +481,10 @@ st.set_page_config(page_title="PV 모듈 자동배치", layout="wide")          
 # ---- 사이드바 입력 위젯들 ----
 st.sidebar.image("hanbit_logo.svg")                                           # 로고 이미지 (실행 경로에 파일이 없으면 에러날 수 있음 - 상대경로 주의)
 st.sidebar.header("모듈 배치 설정")
-module_w = st.sidebar.number_input("모듈 가로(m)", value=1.0, step=0.1)         # 모듈 가로 길이 입력 (기본 1.0m)
-module_h = st.sidebar.number_input("모듈 세로(m)", value=2.0, step=0.1)         # 모듈 세로 길이 입력 (기본 2.0m)
+module_w = st.sidebar.number_input("모듈 가로(m)", value=1.134, step=0.1)       # 모듈 가로 길이 입력 (기본 1.0m)
+module_h = st.sidebar.number_input("모듈 세로(m)", value=2.465, step=0.1)       # 모듈 세로 길이 입력 (기본 2.0m)
 margin = st.sidebar.number_input("지붕 이격거리(m)", value=0.5, step=0.1)       # 지붕 가장자리에서 얼마나 띄울지 (유지보수/소방 통로용)
-watt = st.sidebar.number_input("모듈 1장당 용량(W)", value=450, step=10)        # 모듈 1장의 정격 출력
+watt = st.sidebar.number_input("모듈 1장당 용량(W)", value=640, step=10)        # 모듈 1장의 정격 출력
 tilt_input = st.sidebar.number_input("지붕 경사각(tilt, °)", value=15.0, step=1.0, 
                                      help="박공지붕은 실측/도면상 경사각, 평지붕은 무시되고 자동 최적화됩니다.")
 # ↑ 박공지붕일 때 발전량 계산에 쓰이는 경사각. 평지붕은 아래 로직에서 opt_tilt로 별도 계산되므로 이 값은 무시됨
