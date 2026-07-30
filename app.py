@@ -371,21 +371,31 @@ def get_satellite_image(lat, lon):
         return Image.open(io.BytesIO(res.content)).convert("RGB")
     return None
 
-def draw_ridge_overlay(base_img, ridge_azimuths, center_lat, center_lon):           # N개 지붕의 용마루 방향선들을 위성사진 위에 노란색으로 그리기
-    img = base_img.copy()                                                           # 원본 훼손 방지를 위해 복사본에 그림
+def draw_ridge_overlay(base_img, polygons, manual_ridge_lines, ridge_azimuths, center_lat, center_lon):           # N개 지붕의 용마루 방향선들을 위성사진 위에 노란색으로 그리기
+    img = base_img.copy()                                                                                         # 원본 훼손 방지를 위해 복사본에 그림
     draw = ImageDraw.Draw(img)
     w, h = img.size     
-    cx, cy = w // 2, h // 2                                                         # 이미지 중심 = 조회한 좌표 위치 (center 파라미터로 요청했으므로)
 
-    draw.line([(cx - 15, cy), (cx + 15, cy)], fill="red", width=3)                  # 십자선 가로
-    draw.line([(cx, cy - 15), (cx, cy + 15)], fill="red", width=3)                  # 십자선 세로
-    
-    # 각 지붕의 용마루 방위각선 그리기
-    for ridge_az in ridge_azimuths:
-        rad = math.radians(ridge_az)
-        dx, dy = 150 * math.sin(rad), -150 * math.cos(rad)
-        draw.line([(cx - dx, cy - dy), (cx + dx, cy + dy)], fill="yellow", width=3)
-        
+    # 1. 수동으로 직접 그린 용마루선들이 있는 경우 -> 실제 클릭 좌표대로 선 그리기
+    if manual_ridge_lines:
+        for line in manual_ridge_lines:
+            p1_ll, p2_ll = line
+            # 위경도 좌표를 이미지 픽셀 좌표로 변환
+            px1 = latlon_to_pixel(p1_ll[0], p1_ll[1], center_lat, center_lon, 18, w, h)
+            px2 = latlon_to_pixel(p2_ll[0], p2_ll[1], center_lat, center_lon, 18, w, h)
+            draw.line([px1, px2], fill="yellow", width=4)
+
+    # 2. 수동 용마루선이 없는 지붕(자동 또는 단순 방위각) -> 각 지붕의 무게중심 기준 방위각선 그리기
+    else:
+        for poly, ridge_az in zip(polygons, ridge_azimuths):
+            # 각 지붕 폴리곤의 중심점 구하기
+            c_lon, c_lat = poly.centroid.x, poly.centroid.y
+            cx, cy = latlon_to_pixel(c_lat, c_lon, center_lat, center_lon, 18, w, h)
+
+            rad = math.radians(ridge_az)
+            dx, dy = 80 * math.sin(rad), -80 * math.cos(rad)
+            draw.line([(cx - dx, cy - dy), (cx + dx, cy + dy)], fill="yellow", width=3)
+
     return img
 
 def draw_polygon_overlay(base_img, polygons, center_lat, center_lon):               # N개 지붕의 외곽 테두리(빨강) 및 MBR(노랑) 모두 그리기
@@ -748,8 +758,9 @@ if st.button("분석 및 모듈 배치 실행"):
                 "addr_name": addr_name,
                 "lat": lat, "lon": lon,
                 "polygon": roof_polygons[0],
-                "all_polygons": roof_polygons,  # 전체 수동 지붕 리스트
-                "all_ridge_azs": all_ridge_azs, # 전체 용마루 각도 리스트
+                "all_polygons": roof_polygons,                  # 전체 수동 지붕 리스트
+                "manual_ridge_lines": manual_ridge_lines,
+                "all_ridge_azs": all_ridge_azs,                 # 전체 용마루 각도 리스트
                 "ridge_az": main_ridge_az,
                 "ratio": ratio,
                 "is_gable": is_gable,
@@ -807,7 +818,13 @@ if "results" in st.session_state:
     base_img = get_satellite_image(lat, lon)
     if base_img:
         img_poly = draw_polygon_overlay(base_img, r["all_polygons"], lat, lon)
-        img_ridge = draw_ridge_overlay(base_img, r["all_ridge_azs"], lat, lon)
+        img_ridge = draw_ridge_overlay(
+            base_img, 
+            r["all_polygons"], 
+            r.get("manual_ridge_lines", []), 
+            r["all_ridge_azs"], 
+            lat, lon
+        )
         img_modules = draw_modules_overlay(base_img, all_modules, lat, lon)
 
         tab1, tab2, tab3, tab4 = st.tabs(["모듈 풀배치 결과", "건물 외곽 테두리", "지붕 장축 방향", "원본 위성사진"])
