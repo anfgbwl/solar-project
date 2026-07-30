@@ -3,14 +3,16 @@ import requests                                 # 카카오/브이월드 API에 
 import numpy as np                              # 벡터/각도 계산, 배열 연산
 import math                                     # 위경도-픽셀 변환 시 삼각함수 계산 시 사용
 import io                                       # API가 준 이미지 바이트를 PIL 이미지로 바로 읽는 용도
-from PIL import Image, ImageDraw                # 위상사진 위에 폴리곤/모듈 그리는 시각화 기능
+import json                                     # JS <-> Python 데이터 전달용
+from PIL import Image, ImageDraw                # 위성사진 위에 폴리곤/모듈 그리는 시각화 기능
+
+import streamlit.components.v1 as components    # 카카오 지도 커스텀 컴포넌트용
 
 from pvlib import location, irradiance          # 태양 위치/일사량 계산**발전량 추정 엔진
 import pandas as pd                             # 시간대별 데이터 관리 DataFrame
 
 from pyproj import Transformer                                                      # 위경도-UTM 좌표계 변환기
 from shapely.geometry import shape, Polygon, MultiPolygon, box, LineString          # 도형(폴리곤/사각형/선분)
-from shapely.geometry import box
 import shapely.affinity as affinity
 from shapely.affinity import rotate as shapely_rotate                               # 폴리곤 회전
 from shapely.ops import transform as shapely_transform                              # 폴리곤 좌표계 변경
@@ -22,6 +24,7 @@ from streamlit_image_coordinates import streamlit_image_coordinates             
 
 # API 키 설정
 KAKAO_REST_API_KEY = "3b0545d36adb734d199a3d683e9afabc"                             # 카카오 지오코딩 개인 API Key
+KAKAO_JS_KEY = "e423587a7f23d373ce7f37dd556cb724"                                   # 카카오 JS Key
 VWORLD_API_KEY = "E6BC6724-E010-3D7C-B6DD-FF06F832B729"                             # 브이월드 개인 API Key
 DOMAIN = "localhost"
 
@@ -106,7 +109,7 @@ def find_optimal_flat_orientation_fast(lat, lon, tilt_range=range(10, 36, 5), az
 
 
 # ------------------------------------------------------------
-# 1. 카카오 API - 주소 -> 좌표 변환
+# 1. API - 주소 및 건물 정보 조회
 # ------------------------------------------------------------
 @st.cache_data(ttl=3600)  # 같은 주소 재검색 시 API 재호출 없이 캐시 반환
 def get_location_info(address):
@@ -120,10 +123,6 @@ def get_location_info(address):
             return float(docs[0]["y"]), float(docs[0]["x"]), docs[0]["address_name"]    # 위도, 경도, 정제된 주소명 반환
     return None, None, None         # 검색 실패 시 3개 다 None (호출부에서 별도 예외처리는 안 돼 있음 - 주소 오탈자 시 이후 코드에서 에러날 수 있음)
 
-
-# ------------------------------------------------------------
-# 2. VWorld API - 좌표 -> 건물 폴리곤(외곽선) 조회
-# ------------------------------------------------------------
 @st.cache_data(ttl=3600)
 def get_building_polygon(lat: float, lon: float):
     url = "https://api.vworld.kr/req/data"
@@ -148,6 +147,119 @@ def get_building_polygon(lat: float, lon: float):
         geometry = max(geometry.geoms, key=lambda p: p.area)                        # 그중 면적이 가장 큰 조각만 대표로 사용
     
     return geometry, props
+
+
+# ------------------------------------------------------------
+# 2. 카카오 지도 정밀 드로잉 컴포넌트
+# ------------------------------------------------------------
+def render_kakao_map_drawer(center_lat, center_lon, zoom_level=2):
+    """
+    카카오 지도 API + Drawing Manager를 Streamlit 내부에 렌더링.
+    마우스 휠 Zoom / Pan / 자유 다각형 & 선 드로잉 완벽 지원.
+    """
+    html_code = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="utf-8">
+        <style>
+            body {{ margin: 0; padding: 0; font-family: sans-serif; }}
+            #map {{ width: 100%; height: 560px; border-radius: 8px; border: 1px solid #ccc; }}
+            .btn-group {{ margin-bottom: 8px; display: flex; gap: 6px; flex-wrap: wrap; }}
+            .btn {{ padding: 8px 12px; background: #2c3e50; color: #fff; border: none; border-radius: 4px; cursor: pointer; font-size: 12px; font-weight: bold; }}
+            .btn:hover {{ background: #34495e; }}
+            .btn-apply {{ background: #27ae60 !important; margin-left: auto; }}
+            .btn-clear {{ background: #e74c3c !important; }}
+        </style>
+        <script type="text/javascript" src="//dapi.kakao.com/v2/maps/sdk.js?appkey={KAKAO_JS_KEY}&libraries=drawing,services"></script>
+    </head>
+    <body>
+        <div class="btn-group">
+            <button class="btn" onclick="selectOverlay('POLYGON', 'roof')">지붕 그리기</button>
+            <button class="btn" onclick="selectOverlay('POLYLINE', 'ridge')">용마루 그리기</button>
+            <button class="btn" onclick="selectOverlay('POLYGON', 'obstacle')">장애물 그리기</button>
+            <button class="btn btn-clear" onclick="clearMap()">전체 초기화</button>
+            <button class="btn btn-apply" onclick="sendDataToStreamlit()">영역 설정 확정</button>
+        </div>
+        <div id="map"></div>
+
+        <script>
+            var container = document.getElementById('map');
+            var options = {{
+                center: new kakao.maps.LatLng({center_lat}, {center_lon}),
+                level: {zoom_level}
+            }};
+            var map = new kakao.maps.Map(container, options);
+            map.setMapTypeId(kakao.maps.MapTypeId.HYBRID); // 고화질 항공 스카이뷰 기본 설정
+
+            var manager = new kakao.maps.DrawingManager({{
+                map: map,
+                drawingMode: [],
+                guideTooltip: ['draw', 'drag', 'edit'],
+                polygonOptions: {{
+                    draggable: true,
+                    removable: true,
+                    strokeColor: '#FF0000',
+                    fillColor: '#FF0000',
+                    fillOpacity: 0.35
+                }},
+                polylineOptions: {{
+                    draggable: true,
+                    removable: true,
+                    strokeColor: '#00FF00',
+                    strokeWidth: 4
+                }}
+            }});
+
+            function selectOverlay(type, mode) {{
+                manager.cancel();
+                if (mode === 'obstacle') {{
+                    manager.setStyle(kakao.maps.DrawingManager.POLYGON, 'fillColor', '#333333');
+                    manager.setStyle(kakao.maps.DrawingManager.POLYGON, 'strokeColor', '#000000');
+                }} else if (mode === 'roof') {{
+                    manager.setStyle(kakao.maps.DrawingManager.POLYGON, 'fillColor', '#FF0000');
+                    manager.setStyle(kakao.maps.DrawingManager.POLYGON, 'strokeColor', '#FF0000');
+                }}
+                manager.select(kakao.maps.DrawingObjectTypes[type]);
+            }}
+
+            function clearMap() {{
+                manager.clear();
+            }}
+
+            function sendDataToStreamlit() {{
+                var data = manager.getData();
+                var result = {{ roofs: [], ridges: [], obstacles: [] }};
+
+                if (data[kakao.maps.DrawingObjectTypes.POLYGON]) {{
+                    data[kakao.maps.DrawingObjectTypes.POLYGON].forEach(function(poly) {{
+                        var path = poly.points.map(function(pt) {{ return [pt.y, pt.x]; }}); // [lat, lon]
+                        if (poly.options.fillColor === '#333333') {{
+                            result.obstacles.push(path);
+                        }} else {{
+                            result.roofs.push(path);
+                        }}
+                    }});
+                }}
+
+                if (data[kakao.maps.DrawingObjectTypes.POLYLINE]) {{
+                    data[kakao.maps.DrawingObjectTypes.POLYLINE].forEach(function(line) {{
+                        var path = line.points.map(function(pt) {{ return [pt.y, pt.x]; }}); // [lat, lon]
+                        result.ridges.push(path);
+                    }});
+                }}
+
+                // Streamlit 컴포넌트 세션으로 데이터 넘기기
+                window.parent.postMessage({{
+                    type: 'streamlit:setComponentValue',
+                    value: JSON.stringify(result)
+                }}, '*');
+            }}
+        </script>
+    </body>
+    </html>
+    """
+    return components.html(html_code, height=620)
 
 
 # ------------------------------------------------------------
@@ -186,10 +298,6 @@ def check_aspect_ratio(polygon):                                # 건물의 장�
     lengths.sort(reverse=True)
     return lengths[0] / lengths[2]                              # 마주보는 변끼리는 길이가 같으므로, 0번째(장변)/2번째(단변) = 종횡비
 
-
-# ------------------------------------------------------------
-# 4. 좌표계/도형 변환 헬퍼
-# ------------------------------------------------------------
 def latlon_to_pixel(lat, lon, center_lat, center_lon, zoom, img_w, img_h):                  # 위경도를 정적맵 이미지 위의 픽셀 좌표로 변환
     def project(lat, lon, zoom):
         siny = min(max(math.sin(math.radians(lat)), -0.9999), 0.9999)                       # 극지방 근처 발산 방지용으로 값 범위 제한
@@ -200,70 +308,12 @@ def latlon_to_pixel(lat, lon, center_lat, center_lon, zoom, img_w, img_h):      
     px_w, py_w = project(lat, lon, zoom)                                                    # 변환하려는 지점의 전체지도 픽셀 위치
     return img_w / 2 + (px_w - cx_w), img_h / 2 + (py_w - cy_w)                             # 중심 기준 상대좌표로 변환해서 실제 이미지 내 픽셀 위치 산출
 
-def pixel_to_latlon(img_x, img_y, center_lat, center_lon, zoom, img_w, img_h):
-    """
-    latlon_to_pixel의 역함수 (NEW).
-    캔버스에서 사용자가 클릭한 픽셀 좌표 -> 실제 위경도로 변환할 때 사용.
-    """
-    def project(lat, lon, zoom):
-        siny = min(max(math.sin(math.radians(lat)), -0.9999), 0.9999)
-        x = 256 * (0.5 + lon / 360) * (2 ** zoom)
-        y = 256 * (0.5 - math.log((1 + siny) / (1 - siny)) / (4 * math.pi)) * (2 ** zoom)
-        return x, y
- 
-    cx_w, cy_w = project(center_lat, center_lon, zoom)
-    px_w = img_x - img_w / 2 + cx_w
-    py_w = img_y - img_h / 2 + cy_w
- 
-    n = 2 ** zoom
-    X = px_w / (256 * n)
-    Y = py_w / (256 * n)
-    lon = (X - 0.5) * 360
-    siny = math.tanh((0.5 - Y) * 2 * math.pi)
-    lat = math.degrees(math.asin(siny))
-    return lat, lon
-
-def polygon_to_utm(p): return shapely_transform(lambda x, y: to_utm.transform(x, y), p)     # 폴리곤 전체를 위경도->UTM(미터)로 일괄 변환
-def polygon_to_wgs84(p): return shapely_transform(lambda x, y: to_wgs.transform(x, y), p)   # 반대로 UTM->위경도로 일괄 변환
-
-
- 
-# ------------------------------------------------------------
-# 4-1. 캔버스(수동 그리기) 결과 파싱
-# ------------------------------------------------------------
-def draw_points_preview(base_img, points, closed=False, color="red"):
-    """클릭으로 찍은 점들과 연결선을 이미지 위에 미리보기로 그림"""
-    img = base_img.copy()
-    draw = ImageDraw.Draw(img)
-    for x, y in points:
-        draw.ellipse([x - 4, y - 4, x + 4, y + 4], fill=color, outline="white")
-    if len(points) >= 2:
-        draw.line(points + ([points[0]] if closed else []), fill=color, width=2)
-    return img
- 
- 
-def polygon_points_to_shapely(points_px, center_lat, center_lon, zoom=18, img_w=500, img_h=500):
-    """픽셀 좌표 목록 -> 위경도 shapely Polygon (다른 함수들과 동일하게 (lon, lat) 순서로 저장)"""
-    coords = []
-    for px, py in points_px:
-        lat, lon = pixel_to_latlon(px, py, center_lat, center_lon, zoom, img_w, img_h)
-        coords.append((lon, lat))
-    return Polygon(coords)
- 
- 
-def rect_pixel_to_polygon(rect_px, center_lat, center_lon, zoom=18, img_w=500, img_h=500):
-    """사각형 픽셀 좌표(장애물) -> 위경도 shapely Polygon"""
-    x0, y0, x1, y1 = rect_px
-    corners_px = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    coords = []
-    for px, py in corners_px:
-        lat, lon = pixel_to_latlon(px, py, center_lat, center_lon, zoom, img_w, img_h)
-        coords.append((lon, lat))
-    return Polygon(coords)
+def polygon_to_utm(p): return shapely_transform(lambda x, y: to_utm.transform(x, y), p)
+def polygon_to_wgs84(p): return shapely_transform(lambda x, y: to_wgs.transform(x, y), p)
 
 
 # ------------------------------------------------------------
-# 5. 지붕 분할 및 모듈 격자 배치 로직
+# 4. 지붕 분할 및 모듈 격자 배치 로직
 # ------------------------------------------------------------
 def split_polygon_by_ridge(polygon_wgs84: Polygon, ridge_azimuth_north: float):         # 건물 폴리곤을 용마루 선을 기준으로 두 개의 지붕 사면 폴리곤으로 잘라냄
     poly_m = polygon_to_utm(polygon_wgs84)                                              # 미터 단위 좌표계로 변환 (거리 계산 정확도를 위해)
@@ -405,7 +455,7 @@ def generate_module_layout(polygon_wgs84, alignment_azimuth, module_w, module_h,
 
 
 # ------------------------------------------------------------
-# 6. 시각화 (위성사진 위에 결과 겹쳐 그리기)
+# 5. 시각화 (결과 렌더링)
 # ------------------------------------------------------------
 @st.cache_data(ttl=3600)
 def get_satellite_image(lat, lon):
@@ -474,7 +524,7 @@ def draw_modules_overlay(base_img, modules_wgs84, center_lat, center_lon):      
 
 
 # ============================================================
-# STREAMLIT UI 영역 - 여기부터는 위젯 배치와 버튼 눌렀을 때의 흐름
+# STREAMLIT UI
 # ============================================================
 st.set_page_config(page_title="PV 모듈 자동배치", layout="wide")                # 브라우저 탭 제목, 화면 넓게 사용
 
@@ -527,172 +577,52 @@ if manual_mode:
             st.session_state["manual_geo_lat"] = g_lat
             st.session_state["manual_geo_lon"] = g_lon
             st.session_state["manual_geo_addr"] = g_addr
-            st.session_state["manual_geo_img"] = get_satellite_image(g_lat, g_lon)
-            # 새 위치를 불러오면 그리던 것/확정된 것 전부 초기화
-            st.session_state["roof_points"] = []
-            st.session_state["obstacle_pending"] = []
-            st.session_state["obstacle_rects_px"] = []
-            st.session_state["ridge_points_px"] = []
-            st.session_state["manual_roofs"] = []
-            st.session_state["manual_ridge_lines"] = []
-            st.session_state.pop("manual_obstacles", None)
-            st.session_state["last_coord_roof"] = None
-            st.session_state["last_coord_ridge"] = None
-            st.session_state["last_coord_obstacle"] = None
+            st.success(f"위치 확인됨: {g_addr}")
 
-    if st.session_state.get("manual_geo_img") is not None:
-        st.success(f"위치 확인됨: {st.session_state['manual_geo_addr']}")
-
-        draw_target = st.radio(
-            "그릴 대상",
-            ["지붕 외곽선 (클릭으로 꼭짓점을 순서대로 찍기)",
-             "장애물 (클릭 2번 = 대각선 두 꼭짓점, 여러 개 가능)",
-             "용마루선 (클릭 2번 = 시작점→끝점, 지붕을 완전히 가로지르게, 여러 개 가능)"],
-            horizontal=True,
-        )
-        is_roof_mode = "외곽선" in draw_target
-        is_ridge_mode = "용마루선" in draw_target
-
-        st.session_state.setdefault("roof_points", [])
-        st.session_state.setdefault("obstacle_pending", [])
-        st.session_state.setdefault("obstacle_rects_px", [])
-        st.session_state.setdefault("ridge_points_px", [])
-        st.session_state.setdefault("manual_roofs", [])
-        st.session_state.setdefault("manual_ridge_lines", [])      # (NEW) 인덱스 매칭 없이 그냥 선 목록
-        st.session_state.setdefault("last_coord_roof", None)
-        st.session_state.setdefault("last_coord_ridge", None)
-        st.session_state.setdefault("last_coord_obstacle", None)
-
+    if "manual_geo_lat" in st.session_state:
         g_lat = st.session_state["manual_geo_lat"]
         g_lon = st.session_state["manual_geo_lon"]
 
-        # ---- 미리보기 이미지 조합: 확정된 것들(배경) -> 그리는 중인 것(위) ----
-        preview = st.session_state["manual_geo_img"]
+        # 카카오 지도 드로잉 렌더링
+        raw_map_data = render_kakao_map_drawer(g_lat, g_lon)
 
-        for roof_poly in st.session_state["manual_roofs"]:
-            pts = [latlon_to_pixel(lat, lon, g_lat, g_lon, 18, 500, 500) for lon, lat in roof_poly.exterior.coords]
-            preview = draw_points_preview(preview, pts, closed=True, color="red")
+        # 사용자가 "영역 설정 확정" 버튼을 눌러 넘긴 JSON 데이터 파싱
+        if raw_map_data:
+            try:
+                parsed = json.loads(raw_map_data)
+                
+                # 1. 지붕
+                manual_roofs = []
+                for r_path in parsed.get("roofs", []):
+                    coords = [(pt[1], pt[0]) for pt in r_path] # (lon, lat)
+                    if len(coords) >= 3:
+                        manual_roofs.append(Polygon(coords))
+                
+                # 2. 장애물
+                manual_obstacles = []
+                for o_path in parsed.get("obstacles", []):
+                    coords = [(pt[1], pt[0]) for pt in o_path]
+                    if len(coords) >= 3:
+                        manual_obstacles.append(Polygon(coords))
 
-        for p1_latlon, p2_latlon in st.session_state["manual_ridge_lines"]:
-            px1 = latlon_to_pixel(p1_latlon[0], p1_latlon[1], g_lat, g_lon, 18, 500, 500)
-            px2 = latlon_to_pixel(p2_latlon[0], p2_latlon[1], g_lat, g_lon, 18, 500, 500)
-            preview = draw_points_preview(preview, [px1, px2], closed=False, color="lime")
+                # 3. 용마루선
+                manual_ridge_lines = []
+                for l_path in parsed.get("ridges", []):
+                    if len(l_path) >= 2:
+                        p1 = (l_path[0][0], l_path[0][1]) # (lat, lon)
+                        p2 = (l_path[1][0], l_path[1][1])
+                        manual_ridge_lines.append((p1, p2))
 
-        if is_roof_mode:
-            preview = draw_points_preview(preview, st.session_state["roof_points"], closed=False, color="red")
-        elif is_ridge_mode:
-            preview = draw_points_preview(preview, st.session_state["ridge_points_px"], closed=False, color="lime")
-        else:
-            for (x0, y0, x1, y1) in st.session_state["obstacle_rects_px"]:
-                preview = draw_points_preview(preview, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], closed=True, color="gray")
-            preview = draw_points_preview(preview, st.session_state["obstacle_pending"], closed=False, color="orange")
+                st.session_state["manual_roofs"] = manual_roofs
+                st.session_state["manual_obstacles"] = manual_obstacles
+                st.session_state["manual_ridge_lines"] = manual_ridge_lines
 
-        mode_key = "roof" if is_roof_mode else ("ridge" if is_ridge_mode else "obstacle")
-        coord = streamlit_image_coordinates(preview, key=f"coord_{mode_key}")
+                st.success(f"📌 지도에서 반영 완료! (지붕: {len(manual_roofs)}개 / 용마루: {len(manual_ridge_lines)}개 / 장애물: {len(manual_obstacles)}개)")
 
-        # ---- 클릭 처리 ----
-        if coord is not None:
-            new_point = (coord["x"], coord["y"])
+            except Exception as e:
+                pass
 
-            if is_roof_mode:
-                if st.session_state["last_coord_roof"] != new_point:
-                    st.session_state["last_coord_roof"] = new_point
-                    st.session_state["roof_points"].append(new_point)
-                    st.rerun()
-
-            elif is_ridge_mode:
-                if st.session_state["last_coord_ridge"] != new_point:
-                    st.session_state["last_coord_ridge"] = new_point
-                    st.session_state["ridge_points_px"].append(new_point)
-                    if len(st.session_state["ridge_points_px"]) == 2:
-                        p1_latlon = pixel_to_latlon(*st.session_state["ridge_points_px"][0], g_lat, g_lon, 18, 500, 500)
-                        p2_latlon = pixel_to_latlon(*st.session_state["ridge_points_px"][1], g_lat, g_lon, 18, 500, 500)
-                        # 선택박스 없이 바로 리스트에 추가 -> 어느 지붕 것인지는 분석 시점에 교차 판정으로 자동 매칭
-                        st.session_state["manual_ridge_lines"].append((p1_latlon, p2_latlon))
-                        st.session_state["ridge_points_px"] = []
-                    st.rerun()
-
-            else:
-                if st.session_state["last_coord_obstacle"] != new_point:
-                    st.session_state["last_coord_obstacle"] = new_point
-                    st.session_state["obstacle_pending"].append(new_point)
-                    if len(st.session_state["obstacle_pending"]) == 2:
-                        (x0, y0), (x1, y1) = st.session_state["obstacle_pending"]
-                        st.session_state["obstacle_rects_px"].append(
-                            (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
-                        )
-                        st.session_state["obstacle_pending"] = []
-                    st.rerun()
-
-        # ---- 버튼 3개 ----
-        btn_cols = st.columns(3)
-
-        if btn_cols[0].button("마지막 점/선 취소"):
-            if is_roof_mode and st.session_state["roof_points"]:
-                st.session_state["roof_points"].pop()
-            elif is_ridge_mode:
-                if st.session_state["ridge_points_px"]:
-                    st.session_state["ridge_points_px"].pop()          # 그리는 중인 첫 점 취소
-                elif st.session_state["manual_ridge_lines"]:
-                    st.session_state["manual_ridge_lines"].pop()       # 마지막으로 완성된 선 취소
-            elif not is_roof_mode and not is_ridge_mode:
-                if st.session_state["obstacle_pending"]:
-                    st.session_state["obstacle_pending"].pop()
-                elif st.session_state["obstacle_rects_px"]:
-                    st.session_state["obstacle_rects_px"].pop()
-            st.rerun()
-
-        if btn_cols[1].button("전체 초기화"):
-            st.session_state["roof_points"] = []
-            st.session_state["obstacle_pending"] = []
-            st.session_state["obstacle_rects_px"] = []
-            st.session_state["ridge_points_px"] = []
-            st.session_state["manual_roofs"] = []
-            st.session_state["manual_ridge_lines"] = []
-            st.session_state.pop("manual_obstacles", None)
-            st.rerun()
-
-        if btn_cols[2].button("구획 확정"):
-            if is_roof_mode:
-                if len(st.session_state["roof_points"]) >= 3:
-                    new_roof = polygon_points_to_shapely(st.session_state["roof_points"], g_lat, g_lon)
-                    st.session_state["manual_roofs"].append(new_roof)
-                    st.session_state["roof_points"] = []
-                    st.session_state["last_coord_roof"] = None
-                    st.success(f"{len(st.session_state['manual_roofs'])}번째 지붕 저장됨")
-                else:
-                    st.warning("점을 3개 이상 찍어야 다각형이 됩니다.")
-            elif is_ridge_mode:
-                st.info("용마루선은 클릭 2번으로 자동 저장됩니다 — 이 버튼은 누르지 않으셔도 됩니다.")
-            else:
-                if st.session_state["obstacle_rects_px"]:
-                    st.session_state["manual_obstacles"] = [
-                        rect_pixel_to_polygon(r, g_lat, g_lon) for r in st.session_state["obstacle_rects_px"]
-                    ]
-                    st.success(f"장애물 {len(st.session_state['manual_obstacles'])}개 저장됨")
-                else:
-                    st.warning("장애물 사각형이 아직 없습니다.")
-
-        # ---- 상태 표시 (NEW: manual_roofs 리스트 기준으로 수정) ----
-        status_cols = st.columns(3)
-        n_roofs = len(st.session_state["manual_roofs"])
-        if n_roofs:
-            status_cols[0].info(f"지붕 {n_roofs}개 설정됨")
-        else:
-            status_cols[0].warning("지붕 외곽선 아직 안 그려짐")
-
-        n_ridges = len(st.session_state["manual_ridge_lines"])
-        if n_ridges:
-            status_cols[1].info(f"용마루선 {n_ridges}개 설정됨")
-        else:
-            status_cols[1].caption("용마루선 없음")
-
-        n_obstacles = len(st.session_state.get("manual_obstacles", []))
-        if n_obstacles:
-            status_cols[2].info(f"장애물 {n_obstacles}개 설정됨")
-        else:
-            status_cols[2].caption("장애물 없음")
-
+            
 st.divider()
 
 # ---- 버튼을 누르면 아래 블록 전체가 실행됨 ----
@@ -835,16 +765,7 @@ if st.button("분석 및 모듈 배치 실행"):
 if "results" in st.session_state:
     r = st.session_state["results"]
     lat, lon = r["lat"], r["lon"]
-    polygon = r["polygon"]
-    ridge_az = r["ridge_az"]
-    ratio = r["ratio"]
-    is_gable = r["is_gable"]
-    detected_type = r["detected_type"]
-    all_modules = r["all_modules"]
-    total_c = r["total_c"]
-    total_kw = r["total_kw"]
-    total_yield_kwh = r["total_yield_kwh"]
-
+    
     st.metric("예상 연간 발전량", f"{total_yield_kwh:,.0f} kWh/년")
     st.success(f"선택된 주소: **{r['addr_name']}**")
 
