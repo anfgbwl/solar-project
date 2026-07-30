@@ -371,28 +371,37 @@ def get_satellite_image(lat, lon):
         return Image.open(io.BytesIO(res.content)).convert("RGB")
     return None
 
-def draw_ridge_overlay(base_img, ridge_az):                                         # 위성사진 중심에 십자선 + 용마루 방향선(노란 직선)을 그려 육안 검증용으로 사용
+def draw_ridge_overlay(base_img, ridge_azimuths, center_lat, center_lon):           # N개 지붕의 용마루 방향선들을 위성사진 위에 노란색으로 그리기
     img = base_img.copy()                                                           # 원본 훼손 방지를 위해 복사본에 그림
     draw = ImageDraw.Draw(img)
     w, h = img.size     
     cx, cy = w // 2, h // 2                                                         # 이미지 중심 = 조회한 좌표 위치 (center 파라미터로 요청했으므로)
+
     draw.line([(cx - 15, cy), (cx + 15, cy)], fill="red", width=3)                  # 십자선 가로
     draw.line([(cx, cy - 15), (cx, cy + 15)], fill="red", width=3)                  # 십자선 세로
     
-    rad = math.radians(ridge_az)
-    dx, dy = 200 * math.sin(rad), -200 * math.cos(rad)                              # 북=0 기준 각도를 이미지 좌표계(위=북쪽, y축 반대)로 변환
-    draw.line([(cx - dx, cy - dy), (cx + dx, cy + dy)], fill="yellow", width=4)     # 중심을 지나는 방향선
+    # 각 지붕의 용마루 방위각선 그리기
+    for ridge_az in ridge_azimuths:
+        rad = math.radians(ridge_az)
+        dx, dy = 150 * math.sin(rad), -150 * math.cos(rad)
+        draw.line([(cx - dx, cy - dy), (cx + dx, cy + dy)], fill="yellow", width=3)
+        
     return img
 
-def draw_polygon_overlay(base_img, polygon, center_lat, center_lon):                # 실제 건물 폴리곤 외곽선(빨강)과 장축 판정용 최소외접사각형(노랑)을 이미지 위에 그림
+def draw_polygon_overlay(base_img, polygons, center_lat, center_lon):               # N개 지붕의 외곽 테두리(빨강) 및 MBR(노랑) 모두 그리기
     img = base_img.copy()
     draw = ImageDraw.Draw(img)
     w, h = img.size
-    px_coords = [latlon_to_pixel(lat, lon, center_lat, center_lon, 18, w, h) for lon, lat in polygon.exterior.coords]
-    draw.line(px_coords, fill="red", width=4)
     
-    mbr_coords = [latlon_to_pixel(lat, lon, center_lat, center_lon, 18, w, h) for lon, lat in polygon.minimum_rotated_rectangle.exterior.coords]
-    draw.line(mbr_coords, fill="yellow", width=3)
+    for poly in polygons:
+        # 지붕 외곽선 (빨간선)
+        px_coords = [latlon_to_pixel(lat, lon, center_lat, center_lon, 18, w, h) for lon, lat in poly.exterior.coords]
+        draw.line(px_coords, fill="red", width=4)
+        
+        # 지붕 최소외접사각형 (노란선)
+        mbr_coords = [latlon_to_pixel(lat, lon, center_lat, center_lon, 18, w, h) for lon, lat in poly.minimum_rotated_rectangle.exterior.coords]
+        draw.line(mbr_coords, fill="yellow", width=2)
+        
     return img
 
 def draw_modules_overlay(base_img, modules_wgs84, center_lat, center_lon):          # 배치된 모듈 하나하나를 위성사진 위에 빨간 사각형으로 그림 (모듈이 작으면 다닥다닥 붙어 뭉쳐 보일 수 있음 - 시각적 한계)
@@ -631,9 +640,11 @@ st.divider()
 if st.button("분석 및 모듈 배치 실행"):
     with st.spinner("주소 및 건물 데이터 분석 중..."):
         try:
-            # 1. 수동 그리기 모드 사용 여부 확인
             manual_roofs = st.session_state.get("manual_roofs", [])
+
+            # 1. 수동 vs 자동 조건 분기
             if manual_mode and manual_roofs:
+                # [수동 모드] 직접 그린 지붕(N개) 데이터 사용
                 lat = st.session_state["manual_geo_lat"]
                 lon = st.session_state["manual_geo_lon"]
                 addr_name = st.session_state["manual_geo_addr"]
@@ -642,7 +653,7 @@ if st.button("분석 및 모듈 배치 실행"):
                 obstacles = st.session_state.get("manual_obstacles", [])
                 union_obs = unary_union(obstacles) if obstacles else None
 
-                # 여러 지붕에 사용할 리스트 및 용마루선
+                # 장애물 제외 처리 후 리스트화
                 roof_polygons = []
                 for r_poly in manual_roofs:
                     if union_obs and r_poly.intersects(union_obs):
@@ -657,13 +668,13 @@ if st.button("분석 및 모듈 배치 실행"):
                 manual_ridge_lines = st.session_state.get("manual_ridge_lines", [])
 
             else:
-                # 자동 인식 (VWorld) - 지붕 1개를 리스트로 감쌈
+                # [자동 모드] VWorld API 데이터 (1개) 사용
                 lat, lon, addr_name = get_location_info(address)
                 polygon, props = get_building_polygon(lat, lon)
-                roof_polygons = [polygon]
+                roof_polygons = [polygon]                                 # VWorld 지붕 1개를 리스트에 보관
                 manual_ridge_lines = []
 
-            # 2. 지붕 형태 판정
+            # 2. 지붕 형태 판정 (박공 vs 평지붕)
             if "박공지붕" in roof_option:
                 is_gable = True
             elif "일반 옥상형" in roof_option:
@@ -684,9 +695,9 @@ if st.button("분석 및 모듈 배치 실행"):
             total_yield_kwh = 0.0
             c1_sum, kw1_sum, c2_sum, kw2_sum = 0, 0.0, 0, 0.0
             s1_s_last, s2_s_last = 0, 0
-            main_ridge_az = 0
+            all_ridge_azs = []
 
-            for idx, poly in enumerate(roof_polygons):
+            for poly in roof_polygons:
                 # 용마루선 교차 매칭 확인
                 matched_ridge = find_matching_ridge_line(poly, manual_ridge_lines)
 
@@ -724,6 +735,11 @@ if st.button("분석 및 모듈 배치 실행"):
                     total_yield_kwh += (yield_per_kw * kw)
                     main_ridge_az = get_ridge_azimuth(poly)
 
+            # 3.5. 지붕 폴리곤 유효성 최종 검증 (추가된 안전장치)
+            if not roof_polygons:
+                st.warning("⚠️ 유효한 지붕 영역이 없습니다. 장애물이 지붕 전체를 가리고 있거나 지붕 영역을 다시 그려주세요.")
+                st.stop()
+
             # 4. 결과 집계 및 세션 저장
             ratio = check_aspect_ratio(roof_polygons[0])
             detected_type = f"박공지붕 ({len(roof_polygons)}개 구획)" if is_gable else f"일반 옥상형 ({len(roof_polygons)}개 구획)"
@@ -731,8 +747,9 @@ if st.button("분석 및 모듈 배치 실행"):
             results = {
                 "addr_name": addr_name,
                 "lat": lat, "lon": lon,
-                "polygon": roof_polygons[0], # 대표 폴리곤 (시각화 센터용)
-                "all_polygons": roof_polygons,
+                "polygon": roof_polygons[0],
+                "all_polygons": roof_polygons,  # 전체 수동 지붕 리스트
+                "all_ridge_azs": all_ridge_azs, # 전체 용마루 각도 리스트
                 "ridge_az": main_ridge_az,
                 "ratio": ratio,
                 "is_gable": is_gable,
@@ -742,6 +759,7 @@ if st.button("분석 및 모듈 배치 실행"):
                 "total_yield_kwh": total_yield_kwh,
                 "s1_s": s1_s_last, "s2_s": s2_s_last,
             }
+
             if is_gable:
                 results.update({"c1": c1_sum, "kw1": kw1_sum, "c2": c2_sum, "kw2": kw2_sum})
             else:
@@ -768,7 +786,7 @@ if "results" in st.session_state:
     total_yield_kwh = r["total_yield_kwh"]
 
     st.metric("예상 연간 발전량", f"{total_yield_kwh:,.0f} kWh/년")
-    st.success(f"📍 선택된 주소: **{r['addr_name']}**")
+    st.success(f"선택된 주소: **{r['addr_name']}**")
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("적용된 지붕 형태", detected_type)
@@ -788,17 +806,17 @@ if "results" in st.session_state:
     st.subheader("배치 결과")
     base_img = get_satellite_image(lat, lon)
     if base_img:
-        img_ridge = draw_ridge_overlay(base_img, ridge_az)
-        img_poly = draw_polygon_overlay(base_img, polygon, lat, lon)
+        img_poly = draw_polygon_overlay(base_img, r["all_polygons"], lat, lon)
+        img_ridge = draw_ridge_overlay(base_img, r["all_ridge_azs"], lat, lon)
         img_modules = draw_modules_overlay(base_img, all_modules, lat, lon)
 
         tab1, tab2, tab3, tab4 = st.tabs(["모듈 풀배치 결과", "건물 외곽 테두리", "지붕 장축 방향", "원본 위성사진"])
         with tab1:
             st.image(img_modules, caption=f"최종 배치 결과 ({total_c}장)", use_container_width=True)
         with tab2:
-            st.image(img_poly, caption="건물 외곽선(빨간선) 및 Minimum Bounding Box(노란선)", use_container_width=True)
+            st.image(img_poly, caption="건물 외곽선(빨간선) (총 {len(r['all_polygons'])}개 구획)", use_container_width=True)
         with tab3:
-            st.image(img_ridge, caption=f"중심점 및 장축 방위각 ({ridge_az:.1f}°)", use_container_width=True)
+            st.image(img_ridge, caption=f"지붕별 용마루/장축 방향선", use_container_width=True)
         with tab4:
             st.image(base_img, caption="VWorld 18레벨 원본 위성사진", use_container_width=True)
 
