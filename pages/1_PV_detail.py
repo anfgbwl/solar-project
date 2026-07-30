@@ -19,7 +19,9 @@ if "pv_lat" not in st.session_state:
     st.stop()
 
 lat, lon = st.session_state["pv_lat"], st.session_state["pv_lon"]
+address = st.session_state["address"]
 st.caption(f"분석 좌표: {lat:.6f}, {lon:.6f}")
+st.caption(f"주소: {address}")
 
 
 # ---- 1. PVGIS 실제 기상데이터(TMY) 가져오기 (청천공 가정 대신 진짜 관측 기반) ----
@@ -202,7 +204,7 @@ if "sanity_results" in st.session_state:
         st.success("모든 검증 통과 — 물리적으로 타당한 결과입니다.")
     else:
         st.error("일부 검증 실패 — 로직 재점검이 필요합니다.")
-        
+
 
 # ---- 4. 특정 조합 상세 분석 (월별 발전량, 손실 breakdown) ----
 st.divider()
