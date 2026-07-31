@@ -150,116 +150,208 @@ def get_building_polygon(lat: float, lon: float):
 
 
 # ------------------------------------------------------------
-# 2. 카카오 지도 정밀 드로잉 컴포넌트
+# 2. 카카오 지도 JS 그리기 도구
 # ------------------------------------------------------------
-def render_kakao_map_drawer(center_lat, center_lon, zoom_level=2):
+def render_kakao_draw_map(center_lat, center_lon, kakao_js_key, height=650):
     """
-    카카오 지도 API + Drawing Manager를 Streamlit 내부에 렌더링.
-    마우스 휠 Zoom / Pan / 자유 다각형 & 선 드로잉 완벽 지원.
+    카카오맵을 위성사진(HYBRID) 모드로 띄우고, 클릭으로 지붕/용마루선/장애물을 그리는
+    순수 JS 도구. Streamlit 컴포넌트가 아니라서 그린 결과가 파이썬으로 자동으로
+    넘어오진 않고, 화면의 '좌표 내보내기' 버튼을 누르면 텍스트박스에 JSON이 뜨는데
+    그걸 사용자가 직접 복사해서 아래 Streamlit 입력창에 붙여넣는 방식(수동 연동).
     """
-    html_code = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <meta charset="utf-8">
-        <style>
-            body {{ margin: 0; padding: 0; font-family: sans-serif; }}
-            #map {{ width: 100%; height: 560px; border-radius: 8px; border: 1px solid #ccc; }}
-            .btn-group {{ margin-bottom: 8px; display: flex; gap: 6px; flex-wrap: wrap; }}
-            .btn {{ padding: 8px 12px; background: #2c3e50; color: #fff; border: none; border-radius: 4px; cursor: pointer; font-size: 12px; font-weight: bold; }}
-            .btn:hover {{ background: #34495e; }}
-            .btn-apply {{ background: #27ae60 !important; margin-left: auto; }}
-            .btn-clear {{ background: #e74c3c !important; }}
-        </style>
-        <script type="text/javascript" src="//dapi.kakao.com/v2/maps/sdk.js?appkey={KAKAO_JS_KEY}&libraries=drawing,services"></script>
-    </head>
-    <body>
-        <div class="btn-group">
-            <button class="btn" onclick="selectOverlay('POLYGON', 'roof')">지붕 그리기</button>
-            <button class="btn" onclick="selectOverlay('POLYLINE', 'ridge')">용마루 그리기</button>
-            <button class="btn" onclick="selectOverlay('POLYGON', 'obstacle')">장애물 그리기</button>
-            <button class="btn btn-clear" onclick="clearMap()">전체 초기화</button>
-            <button class="btn btn-apply" onclick="sendDataToStreamlit()">영역 설정 확정</button>
-        </div>
-        <div id="map"></div>
-
-        <script>
-            var container = document.getElementById('map');
-            var options = {{
-                center: new kakao.maps.LatLng({center_lat}, {center_lon}),
-                level: {zoom_level}
-            }};
-            var map = new kakao.maps.Map(container, options);
-            map.setMapTypeId(kakao.maps.MapTypeId.HYBRID); // 고화질 항공 스카이뷰 기본 설정
-
-            var manager = new kakao.maps.DrawingManager({{
-                map: map,
-                drawingMode: [],
-                guideTooltip: ['draw', 'drag', 'edit'],
-                polygonOptions: {{
-                    draggable: true,
-                    removable: true,
-                    strokeColor: '#FF0000',
-                    fillColor: '#FF0000',
-                    fillOpacity: 0.35
-                }},
-                polylineOptions: {{
-                    draggable: true,
-                    removable: true,
-                    strokeColor: '#00FF00',
-                    strokeWidth: 4
-                }}
-            }});
-
-            function selectOverlay(type, mode) {{
-                manager.cancel();
-                if (mode === 'obstacle') {{
-                    manager.setStyle(kakao.maps.DrawingManager.POLYGON, 'fillColor', '#333333');
-                    manager.setStyle(kakao.maps.DrawingManager.POLYGON, 'strokeColor', '#000000');
-                }} else if (mode === 'roof') {{
-                    manager.setStyle(kakao.maps.DrawingManager.POLYGON, 'fillColor', '#FF0000');
-                    manager.setStyle(kakao.maps.DrawingManager.POLYGON, 'strokeColor', '#FF0000');
-                }}
-                manager.select(kakao.maps.DrawingObjectTypes[type]);
-            }}
-
-            function clearMap() {{
-                manager.clear();
-            }}
-
-            function sendDataToStreamlit() {{
-                var data = manager.getData();
-                var result = {{ roofs: [], ridges: [], obstacles: [] }};
-
-                if (data[kakao.maps.DrawingObjectTypes.POLYGON]) {{
-                    data[kakao.maps.DrawingObjectTypes.POLYGON].forEach(function(poly) {{
-                        var path = poly.points.map(function(pt) {{ return [pt.y, pt.x]; }}); // [lat, lon]
-                        if (poly.options.fillColor === '#333333') {{
-                            result.obstacles.push(path);
-                        }} else {{
-                            result.roofs.push(path);
-                        }}
-                    }});
-                }}
-
-                if (data[kakao.maps.DrawingObjectTypes.POLYLINE]) {{
-                    data[kakao.maps.DrawingObjectTypes.POLYLINE].forEach(function(line) {{
-                        var path = line.points.map(function(pt) {{ return [pt.y, pt.x]; }}); // [lat, lon]
-                        result.ridges.push(path);
-                    }});
-                }}
-
-                // Streamlit 컴포넌트 세션으로 데이터 넘기기
-                window.parent.postMessage({{
-                    type: 'streamlit:setComponentValue',
-                    value: JSON.stringify(result)
-                }}, '*');
-            }}
-        </script>
-    </body>
-    </html>
-    """
-    return components.html(html_code, height=620)
+    html_template = """
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  #map { width: 100%; height: __MAPHEIGHT__px; }
+  .toolbar { margin-bottom: 6px; }
+  button { margin-right: 6px; margin-bottom: 4px; padding: 6px 10px; cursor: pointer; }
+  #output { width: 100%; height: 90px; margin-top: 6px; font-family: monospace; font-size: 11px; box-sizing: border-box; }
+  .status { font-size: 13px; margin-top: 6px; color: #333; }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <button id="btn-roof" onclick="setMode('roof')">지붕 그리기</button>
+  <button id="btn-ridge" onclick="setMode('ridge')">용마루선 그리기</button>
+  <button id="btn-obstacle" onclick="setMode('obstacle')">장애물 그리기</button>
+  <button onclick="finishCurrent()">현재 도형 완성</button>
+  <button onclick="undoPoint()">마지막 점/도형 취소</button>
+  <button onclick="resetAll()">지도 위 전체 초기화</button>
+  <button onclick="exportData()" style="background:#FEE500;">좌표 내보내기 (아래 박스에 표시)</button>
+</div>
+<div id="map"></div>
+<div class="status" id="status">모드: 지붕 그리기 | 지붕 0개, 용마루선 0개, 장애물 0개</div>
+<textarea id="output" readonly placeholder="여기에 좌표 JSON이 표시됩니다. 전체 선택(Ctrl+A) 후 복사해서 아래 Streamlit 입력창에 붙여넣으세요."></textarea>
+ 
+<script src="//dapi.kakao.com/v2/maps/sdk.js?appkey=__KAKAOKEY__"></script>
+<script>
+var map = new kakao.maps.Map(document.getElementById('map'), {
+  center: new kakao.maps.LatLng(__LAT__, __LON__),
+  level: 2                                    // 숫자가 작을수록 확대 (1~14, 건물 단위는 1~3 권장)
+});
+map.setMapTypeId(kakao.maps.MapTypeId.HYBRID);  // 위성사진 + 도로/라벨 같이 표시 (SKYVIEW로 바꾸면 라벨 없는 순수 위성사진)
+ 
+var mode = 'roof';                 // 현재 그리기 모드: roof / ridge / obstacle
+var currentPoints = [];            // 지금 그리는 중인 점들 (kakao.maps.LatLng 객체)
+var currentMarkers = [];           // 지금 그리는 중인 점들의 화면 표시용 원(circle) 오버레이
+var currentLine = null;            // 지금 그리는 중인 임시 연결선
+ 
+var roofs = [];                    // 완성된 지붕들: {overlay, points:[[lat,lng],...]}
+var ridges = [];                   // 완성된 용마루선들: {overlay, points:[[lat,lng],[lat,lng]]}
+var obstacles = [];                // 완성된 장애물들: {overlay, points:[[lat,lng],...]}
+ 
+function modeColor() {
+  if (mode === 'roof') return '#FF0000';
+  if (mode === 'ridge') return '#00CC00';
+  return '#808080';
+}
+ 
+function setMode(m) {
+  mode = m;
+  clearCurrent();       // 모드를 바꾸면 그리던 중인 임시 점들은 취소
+  updateStatus();
+}
+ 
+function clearCurrent() {
+  currentPoints = [];
+  currentMarkers.forEach(function(mk){ mk.setMap(null); });
+  currentMarkers = [];
+  if (currentLine) { currentLine.setMap(null); currentLine = null; }
+}
+ 
+function updateStatus() {
+  var modeLabel = mode === 'roof' ? '지붕 그리기' : (mode === 'ridge' ? '용마루선 그리기' : '장애물 그리기');
+  document.getElementById('status').innerText =
+    '모드: ' + modeLabel + ' | 지붕 ' + roofs.length + '개, 용마루선 ' + ridges.length + '개, 장애물 ' + obstacles.length + '개'
+    + ' (현재 찍은 점: ' + currentPoints.length + '개)';
+}
+ 
+// 지도 클릭 -> 점 하나 추가
+kakao.maps.event.addListener(map, 'click', function(mouseEvent) {
+  var latlng = mouseEvent.latLng;
+  currentPoints.push(latlng);
+ 
+  var marker = new kakao.maps.Circle({                 // 클릭 지점 표시용 작은 원
+    map: map, center: latlng, radius: 1,
+    strokeWeight: 6, strokeColor: modeColor(), strokeOpacity: 1,
+    fillColor: modeColor(), fillOpacity: 1
+  });
+  currentMarkers.push(marker);
+ 
+  if (currentLine) currentLine.setMap(null);
+  if (currentPoints.length >= 2) {                      // 점이 2개 이상이면 임시 연결선도 표시
+    currentLine = new kakao.maps.Polyline({
+      map: map, path: currentPoints, strokeWeight: 3, strokeColor: modeColor(), strokeOpacity: 0.9
+    });
+  }
+ 
+  // 용마루선/장애물은 클릭 2번이면 자동으로 도형 완성 (지붕은 점을 몇 개 찍을지 몰라서 수동 완성)
+  if ((mode === 'ridge' || mode === 'obstacle') && currentPoints.length === 2) {
+    finishCurrent();
+  }
+ 
+  updateStatus();
+});
+ 
+function finishCurrent() {
+  if (mode === 'roof') {
+    if (currentPoints.length < 3) { alert('지붕은 점을 3개 이상 찍어야 합니다.'); return; }
+    var polygon = new kakao.maps.Polygon({
+      map: map, path: currentPoints, strokeWeight: 2, strokeColor: '#FF0000',
+      fillColor: '#FF0000', fillOpacity: 0.25
+    });
+    roofs.push({ overlay: polygon, points: currentPoints.map(function(p){ return [p.getLat(), p.getLng()]; }) });
+ 
+  } else if (mode === 'ridge') {
+    if (currentPoints.length < 2) { alert('용마루선은 점을 2개 찍어야 합니다.'); return; }
+    var polyline = new kakao.maps.Polyline({
+      map: map, path: currentPoints, strokeWeight: 4, strokeColor: '#00CC00'
+    });
+    ridges.push({ overlay: polyline, points: currentPoints.map(function(p){ return [p.getLat(), p.getLng()]; }) });
+ 
+  } else if (mode === 'obstacle') {
+    if (currentPoints.length < 2) { alert('장애물은 대각선 두 점을 찍어야 합니다.'); return; }
+    var p1 = currentPoints[0], p2 = currentPoints[1];
+    var rectPath = [                                    // 대각선 두 점으로 축 정렬 사각형 4개 꼭짓점 구성
+      p1,
+      new kakao.maps.LatLng(p1.getLat(), p2.getLng()),
+      p2,
+      new kakao.maps.LatLng(p2.getLat(), p1.getLng())
+    ];
+    var polygon = new kakao.maps.Polygon({
+      map: map, path: rectPath, strokeWeight: 2, strokeColor: '#808080',
+      fillColor: '#808080', fillOpacity: 0.4
+    });
+    obstacles.push({ overlay: polygon, points: rectPath.map(function(p){ return [p.getLat(), p.getLng()]; }) });
+  }
+ 
+  clearCurrent();
+  updateStatus();
+}
+ 
+function undoPoint() {
+  if (currentPoints.length > 0) {                       // 그리는 중인 점이 있으면 그 점만 취소
+    currentPoints.pop();
+    var mk = currentMarkers.pop();
+    if (mk) mk.setMap(null);
+    if (currentLine) { currentLine.setMap(null); currentLine = null; }
+    if (currentPoints.length >= 2) {
+      currentLine = new kakao.maps.Polyline({
+        map: map, path: currentPoints, strokeWeight: 3, strokeColor: modeColor(), strokeOpacity: 0.9
+      });
+    }
+  } else {                                               // 그리는 중인 점이 없으면 마지막으로 완성한 도형을 통째로 취소
+    if (mode === 'roof' && roofs.length > 0) {
+      roofs.pop().overlay.setMap(null);
+    } else if (mode === 'ridge' && ridges.length > 0) {
+      ridges.pop().overlay.setMap(null);
+    } else if (mode === 'obstacle' && obstacles.length > 0) {
+      obstacles.pop().overlay.setMap(null);
+    }
+  }
+  updateStatus();
+}
+ 
+function resetAll() {
+  clearCurrent();
+  roofs.forEach(function(r){ r.overlay.setMap(null); });
+  ridges.forEach(function(r){ r.overlay.setMap(null); });
+  obstacles.forEach(function(r){ r.overlay.setMap(null); });
+  roofs = []; ridges = []; obstacles = [];
+  updateStatus();
+}
+ 
+function exportData() {
+  var data = {
+    roofs: roofs.map(function(r){ return r.points; }),
+    ridges: ridges.map(function(r){ return r.points; }),
+    obstacles: obstacles.map(function(r){ return r.points; })
+  };
+  var jsonStr = JSON.stringify(data);
+  document.getElementById('output').value = jsonStr;
+  try {
+    navigator.clipboard.writeText(jsonStr);             // 가능하면 클립보드에 자동 복사도 시도 (브라우저 보안정책상 실패할 수 있음 - 그때는 직접 복사)
+  } catch (e) { /* 자동 복사 실패는 무시 - 텍스트박스에서 수동으로 복사하면 됨 */ }
+}
+ 
+updateStatus();
+</script>
+</body>
+</html>
+"""
+    html = (
+        html_template
+        .replace("__MAPHEIGHT__", str(max(height - 260, 300)))
+        .replace("__LAT__", str(center_lat))
+        .replace("__LON__", str(center_lon))
+        .replace("__KAKAOKEY__", kakao_js_key)
+    )
+    components.html(html, height=height, scrolling=True)
+ 
 
 
 # ------------------------------------------------------------
@@ -310,6 +402,14 @@ def latlon_to_pixel(lat, lon, center_lat, center_lon, zoom, img_w, img_h):      
 
 def polygon_to_utm(p): return shapely_transform(lambda x, y: to_utm.transform(x, y), p)
 def polygon_to_wgs84(p): return shapely_transform(lambda x, y: to_wgs.transform(x, y), p)
+
+def latlon_pairs_to_polygon(latlon_pairs):
+    """
+    카카오맵 JS에서 내보낸 [[lat, lon], [lat, lon], ...] 형태의 좌표 목록을
+    shapely Polygon으로 변환 (NEW).
+    코드베이스 전체 컨벤션과 동일하게 (lon, lat) 순서로 저장.
+    """
+    return Polygon([(lon, lat) for lat, lon in latlon_pairs])
 
 
 # ------------------------------------------------------------
@@ -559,8 +659,12 @@ roof_option = st.radio(                                                         
 st.divider()
 
 # ------------------------------------------------------------
-# 수동 지붕 그리기 + 장애물(배기구/실외기 등) 표시 섹션
+# 수동 지붕 그리기 (카카오맵 JS 임베드 + 좌표 복사·붙여넣기 방식)
 # ------------------------------------------------------------
+# 예전에는 VWorld 위성사진(zoom 최대 18) 위에 클릭으로 점을 찍는 방식(streamlit_image_coordinates)이었는데,
+# VWorld StaticMap이 줌 18 이상을 지원하지 않아 정밀하게 그리기 어려웠음
+# 그래서 그리는 화면만 카카오맵(줌/이동 자유로움)으로 바꾸고, 완성된 좌표를 복사해서
+# Streamlit 입력창에 붙여넣는 방식으로 변경, 분석 로직(용마루 분할, 모듈 배치 등)은 그대로 재사용
 st.subheader("지붕 그리기 (선택사항)")
 st.caption("VWorld 자동 인식이 옆 건물과 병합되는 등 잘못됐을 때, 또는 배기구·실외기처럼 "
            "모듈을 깔 수 없는 장애물을 제외하고 싶을 때 사용하세요. "
@@ -569,6 +673,11 @@ st.caption("VWorld 자동 인식이 옆 건물과 병합되는 등 잘못됐을 
 manual_mode = st.checkbox("자동 인식 대신 직접 그리기 모드 사용")
 
 if manual_mode:
+    # 세션 상태 기본값 - 이 세 리스트가 최종적으로 분석 로직(아래 분석 및 모듈 배치 실행 버튼)이 읽어가는 데이터임
+    st.session_state.setdefault("manual_roofs", [])            # shapely Polygon 리스트 (지붕 여러 개)
+    st.session_state.setdefault("manual_ridge_lines", [])      # [(p1_latlon, p2_latlon), ...] 용마루선 리스트
+    st.session_state.setdefault("manual_obstacles", [])        # shapely Polygon 리스트 (장애물)
+
     if st.button("주소 위치 확인"):
         g_lat, g_lon, g_addr = get_location_info(address)
         if g_lat is None:
@@ -577,52 +686,83 @@ if manual_mode:
             st.session_state["manual_geo_lat"] = g_lat
             st.session_state["manual_geo_lon"] = g_lon
             st.session_state["manual_geo_addr"] = g_addr
-            st.success(f"위치 확인됨: {g_addr}")
-
-    if "manual_geo_lat" in st.session_state:
-        g_lat = st.session_state["manual_geo_lat"]
-        g_lon = st.session_state["manual_geo_lon"]
-
-        # 카카오 지도 드로잉 렌더링
-        raw_map_data = render_kakao_map_drawer(g_lat, g_lon)
-
-        # 사용자가 "영역 설정 확정" 버튼을 눌러 넘긴 JSON 데이터 파싱
-        if raw_map_data:
-            try:
-                parsed = json.loads(raw_map_data)
-                
-                # 1. 지붕
-                manual_roofs = []
-                for r_path in parsed.get("roofs", []):
-                    coords = [(pt[1], pt[0]) for pt in r_path] # (lon, lat)
-                    if len(coords) >= 3:
-                        manual_roofs.append(Polygon(coords))
-                
-                # 2. 장애물
-                manual_obstacles = []
-                for o_path in parsed.get("obstacles", []):
-                    coords = [(pt[1], pt[0]) for pt in o_path]
-                    if len(coords) >= 3:
-                        manual_obstacles.append(Polygon(coords))
-
-                # 3. 용마루선
-                manual_ridge_lines = []
-                for l_path in parsed.get("ridges", []):
-                    if len(l_path) >= 2:
-                        p1 = (l_path[0][0], l_path[0][1]) # (lat, lon)
-                        p2 = (l_path[1][0], l_path[1][1])
-                        manual_ridge_lines.append((p1, p2))
-
-                st.session_state["manual_roofs"] = manual_roofs
-                st.session_state["manual_obstacles"] = manual_obstacles
-                st.session_state["manual_ridge_lines"] = manual_ridge_lines
-
-                st.success(f"📌 지도에서 반영 완료! (지붕: {len(manual_roofs)}개 / 용마루: {len(manual_ridge_lines)}개 / 장애물: {len(manual_obstacles)}개)")
-
-            except Exception as e:
-                pass
-
             
+    if st.session_state.get("manual_geo_lat") is not None:
+        st.success(f"위치 확인됨: {st.session_state['manual_geo_addr']}")
+
+        render_kakao_draw_map(                                        # 카카오맵 그리기 도구 렌더링
+            center_lat=st.session_state["manual_geo_lat"],
+            center_lon=st.session_state["manual_geo_lon"],
+            kakao_js_key=KAKAO_JS_KEY,
+            height=650,
+        )
+ 
+        pasted_json = st.text_area(
+            "여기에 복사한 좌표 JSON을 붙여넣으세요",
+            height=100,
+            key="pasted_coords",
+            placeholder='예: {"roofs": [[[37.5, 127.0], ...]], "ridges": [...], "obstacles": [...]}',
+        )
+
+        if st.button("붙여넣은 좌표 반영하기"):
+            try:
+                data = json.loads(pasted_json)                         # 카카오맵에서 복사해온 JSON 문자열 파싱
+
+                new_roofs = [latlon_pairs_to_polygon(r) for r in data.get("roofs", [])]
+                new_ridges = [(tuple(p1), tuple(p2)) for p1, p2 in data.get("ridges", [])]   # (lat,lon) 튜플 2개짜리 리스트
+                new_obstacles = [latlon_pairs_to_polygon(o) for o in data.get("obstacles", [])]
+
+                # 기존에 반영된 것들에 추가 (덮어쓰기 아님 - 여러 번 나눠서 그리고 붙여넣어도 누적됨)
+                st.session_state["manual_roofs"].extend(new_roofs)
+                st.session_state["manual_ridge_lines"].extend(new_ridges)
+                st.session_state["manual_obstacles"].extend(new_obstacles)
+
+                st.success(f"반영 완료 — 지붕 {len(new_roofs)}개, 용마루선 {len(new_ridges)}개, "
+                            f"장애물 {len(new_obstacles)}개가 추가됐습니다.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"좌표 파싱 실패: {e} — 텍스트박스 내용을 통째로(중괄호 포함) 복사했는지 확인해주세요.")
+    
+        # ---- 지금까지 반영된 상태 표시 + 카테고리별 개별 삭제 버튼 ----
+        status_cols = st.columns(3)
+
+        n_roofs = len(st.session_state["manual_roofs"])
+        with status_cols[0]:
+            if n_roofs:
+                st.info(f"지붕 {n_roofs}개 반영됨")
+            else:
+                st.warning("지붕 외곽선 아직 없음")
+            if st.button("지붕만 지우기", disabled=(n_roofs == 0)):
+                st.session_state["manual_roofs"] = []
+                st.rerun()
+
+        n_ridges = len(st.session_state["manual_ridge_lines"])
+        with status_cols[1]:
+            if n_ridges:
+                st.info(f"용마루선 {n_ridges}개 반영됨")
+            else:
+                st.caption("용마루선 없음")
+            if st.button("용마루선만 지우기", disabled=(n_ridges == 0)):
+                st.session_state["manual_ridge_lines"] = []
+                st.rerun()
+
+        n_obstacles = len(st.session_state["manual_obstacles"])
+        with status_cols[2]:
+            if n_obstacles:
+                st.info(f"장애물 {n_obstacles}개 반영됨")
+            else:
+                st.caption("장애물 없음")
+            if st.button("장애물만 지우기", disabled=(n_obstacles == 0)):
+                st.session_state["manual_obstacles"] = []
+                st.rerun()
+
+        st.divider()
+        if st.button("전체 초기화 (지붕+용마루선+장애물 다)"):
+            st.session_state["manual_roofs"] = []
+            st.session_state["manual_ridge_lines"] = []
+            st.session_state["manual_obstacles"] = []
+            st.rerun()
+ 
 st.divider()
 
 # ---- 버튼을 누르면 아래 블록 전체가 실행됨 ----
@@ -683,7 +823,7 @@ if st.button("분석 및 모듈 배치 실행"):
             total_kw = 0.0
             total_yield_kwh = 0.0
             c1_sum, kw1_sum, c2_sum, kw2_sum = 0, 0.0, 0, 0.0
-            s1_s_last, s2_s_last = 0, 0
+            s1_s_last, s2_s_last = 0, 0 
             all_ridge_azs = []
 
             for poly in roof_polygons:
